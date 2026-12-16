@@ -15,7 +15,7 @@ drifts. That is the same contract ``generate_website_docs.py`` already provides 
 Two things it guards that a plain copy would not:
 
 1. **Curation.** ``skills/`` also holds maintainer-only skills — ``release``, ``check``,
-   ``pr-council-review``, ``doc-review`` and friends. Those must never reach a
+   ``pr-council-review``, ``sonar``, ``doc-review`` and friends. Those must never reach a
    user's agent. Only :data:`SHIPPED` goes out, and ``--check`` fails on any extra directory
    that appears under the plugin, so a stray copy cannot ride along unnoticed.
 2. **Links that escape the repo.** ``skills/video-production/SKILL.md`` links to

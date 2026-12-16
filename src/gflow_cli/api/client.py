@@ -14,6 +14,8 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import sys
 import time
 from typing import Any, Self
@@ -39,6 +41,7 @@ from gflow_cli.api._flow_session import (
 from gflow_cli.api._flow_session import (
     _LABS_ORIGIN,  # pyright: ignore[reportPrivateUsage]
     JsonObject,
+    RelaunchFailed,
 )
 from gflow_cli.api._flow_session import (
     _extract_provider_error_message as _extract_provider_error_message,  # pyright: ignore[reportPrivateUsage]
@@ -54,6 +57,7 @@ from gflow_cli.api._flow_session import (
 )
 from gflow_cli.api._flow_workspace import MAX_CONCAT_B64_LEN as MAX_CONCAT_B64_LEN
 from gflow_cli.api._flow_workspace import MAX_IMAGE_BYTES as MAX_IMAGE_BYTES
+from gflow_cli.api._flow_workspace import MAX_VIDEO_BYTES as MAX_VIDEO_BYTES
 from gflow_cli.api._flow_workspace import (
     _default_project_title as _default_project_title,  # pyright: ignore[reportPrivateUsage]
 )
@@ -61,11 +65,16 @@ from gflow_cli.api._flow_workspace import (
     _is_supported_image_header as _is_supported_image_header,  # pyright: ignore[reportPrivateUsage]
 )
 from gflow_cli.api._flow_workspace import (
+    _is_supported_video_header as _is_supported_video_header,  # pyright: ignore[reportPrivateUsage]
+)
+from gflow_cli.api._flow_workspace import (
     _unwrap_trpc as _unwrap_trpc,  # pyright: ignore[reportPrivateUsage]
 )
 from gflow_cli.api._flow_workspace import validate_image_file as validate_image_file
+from gflow_cli.api._flow_workspace import validate_video_file as validate_video_file
 from gflow_cli.api.stealth_chrome import CLOSE_TIMEOUT_S as STEALTH_CLOSE_TIMEOUT_S
 from gflow_cli.api.stealth_chrome import StealthChrome
+from gflow_cli.api.submit_policy import BrowserVisibility
 from gflow_cli.api.transports import (
     STANDALONE_ONLY_TRANSPORTS,
     make_transport,
@@ -73,13 +82,17 @@ from gflow_cli.api.transports import (
 )
 from gflow_cli.api.transports.base import (
     FlowTransportStrategy,
+    SupportsQuiesce,
     SupportsTransportSetup,
     TransportSetup,
 )
+from gflow_cli.auth.verification import has_migrated_app_session
 from gflow_cli.browser_manager import (
     browser_proxy_kwargs,
-    channel_for_profile,
     disable_features_args,
+    disable_translate_offer,
+    hide_offscreen_window_on_macos,
+    launch_browser_identity,
     profile_in_use_error,
     window_position_args,
 )
@@ -90,12 +103,37 @@ from gflow_cli.errors import (
     FlowApiError,  # re-exported via gflow_cli.api.__init__
     ProfileAccessError,
     ProfileLockedError,
+    UiModeUnavailableError,
 )
 from gflow_cli.errors import (
     WafRejectionError as WafRejectionError,  # read here by scripts/dev/spike_patchright.py
 )
 from gflow_cli.profile_lease import ProfileLease
+from gflow_cli.profile_store import refuse_if_account_mismatch
 from gflow_cli.winsec import ensure_profile_hardened
+
+
+def _on_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def _check_display_server(visibility: BrowserVisibility) -> None:
+    """Refuse a headed launch on Linux if no display server is available."""
+    if visibility == BrowserVisibility.HEADED and _on_linux():
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            error = UiModeUnavailableError(
+                BrowserVisibility.HEADED,
+                remediation_hint=(
+                    "A headed browser launch requires a display server on Linux, but neither "
+                    "DISPLAY nor WAYLAND_DISPLAY is set. Run under xvfb-run (e.g. "
+                    "'xvfb-run -a gflow ...') or use --browser-visibility headless."
+                ),
+            )
+            error.detail = "A headed browser cannot start: no display server (DISPLAY is unset)."
+            # The class default says retry (a flapping UI arm); a missing display never flaps.
+            error.retryable = False
+            error.next_action = "fix_input"
+            raise error
 
 
 def _is_profile_access_denied(exc: BaseException) -> bool:
@@ -111,7 +149,7 @@ def _is_profile_access_denied(exc: BaseException) -> bool:
 
 # Silence "imported but unused" — FlowApiError is re-exported from this module
 # via ``gflow_cli.api.__init__`` for back-compat with Phase 3 call sites.
-__all__ = ["FlowApiClient", "FlowApiError"]
+__all__ = ["FlowApiClient", "FlowApiError", "RelaunchFailed"]
 
 logger = structlog.get_logger(__name__)
 # issue #222: the NextAuth Flow session cookie + the URL used to seed it.
@@ -132,6 +170,8 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
     # --- lifecycle --------------------------------------------------------
 
     async def __aenter__(self) -> Self:
+        refuse_if_account_mismatch(self.profile_dir)  # #773: before anything opens the profile
+        _check_display_server(self.visibility)
         # --- Step 1: Launch Playwright FIRST so self._page is ready before
         # transport.setup() is called.  This order is load-bearing for S1
         # (EvaluateFetchTransport): it needs a live Page passed via the
@@ -171,9 +211,16 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         # acquire it and spirals into about:blank / TargetClosedError. Tear
         # down everything opened after the driver starts on any failure.
         try:
+            # issue #222 (macOS): pre-read the profile's Flow cookies BEFORE launching
+            # the headed context, so _ensure_context_session_cookie can seed them if the
+            # headed context can't decrypt the on-disk store. Must run pre-launch and
+            # pre-lease — the snapshot's fallback opens a headless context on the same
+            # profile, which would deadlock on the singleton lock once the headed
+            # context holds it. Once per client: relaunch() reuses this snapshot.
+            await self._preread_flow_session_cookies()
             await self._enter_setup()
         except BaseException:
-            await self._close_browser_resources()
+            await self._close_browser_resources(release_lease=True)
             raise
         return self
 
@@ -184,7 +231,10 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         dev-scoped recording subclass that adds ``record_video_dir``) can
         augment the launch without any recording/test concern living in this
         core path. The returned dict is identical to the previous inline call,
-        plus an optional ``record_har_path`` when ``GFLOW_CLI_HAR_PATH`` is set.
+        plus an optional ``record_har_path`` when ``GFLOW_CLI_HAR_PATH`` is set,
+        and the browser selection comes from ``launch_browser_identity`` so
+        ``CHROME_BINARY`` reaches generation (``executable_path``) and a profile
+        without one keeps the ``channel`` it always had.
         """
         kwargs: JsonObject = {
             "user_data_dir": str(self.profile_dir),
@@ -192,7 +242,9 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
             "viewport": {"width": 1280, "height": 720},
             "locale": "en-US",
             "extra_http_headers": {"Accept-Language": "en-US,en;q=0.9"},
-            "channel": channel_for_profile(self.profile_dir),
+            # CHROME_BINARY names the browser when the user has Chromium, Helium, Brave or
+            # Vivaldi; otherwise this is the profile's channel ("chrome" or nothing).
+            **launch_browser_identity(self.profile_dir),
             "ignore_default_args": [
                 "--enable-automation",
                 "--no-sandbox",
@@ -241,12 +293,8 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         Chromium cannot decrypt cookies written by real Chrome (per-app Keychain
         'Chrome Safe Storage'), producing a logged-out context and a confusing
         HTTP 401 at project.createProject. Make that fatal with a clear
-        remediation. On other platforms the bundled fallback may still work
-        (e.g. Windows DPAPI cookie key is per-user), so warn instead of raising —
-        UNLESS the #477 engine guard below detects that the bundled Chromium's
-        major version is older than the one that last wrote the profile: that
-        launch would trigger Chromium's downgrade cleanup and can shred the
-        session store, so it hard-stops on every platform.
+        remediation on every platform. Even where the cookie key is shared,
+        Playwright's bundled build must not open a profile created by real Chrome.
 
         The diagnostic event names the resolved channel / executable /
         user-data-dir / cookie-db presence — the data needed to tell a channel
@@ -260,6 +308,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         from gflow_cli.paths import get_cookies_path
 
         channel = kwargs.get("channel")
+        executable_path = kwargs.get("executable_path")
         wants_chrome = chrome_strategy_requested(self.profile_dir)
         executable = resolved_chrome_binary()
         # Resolve the cookie file the way auth/verification does (Chrome 130+
@@ -277,6 +326,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         logger.info(
             "client.persistent_context_launch",
             channel=channel,
+            executable_path=executable_path,
             chrome_strategy_requested=wants_chrome,
             chrome_executable=executable,
             user_data_dir=str(self.profile_dir),
@@ -292,7 +342,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
             # #1036: scheme://host:port (credentials are refused by Settings).
             proxy=proxy_spec.get("server"),
         )
-        if wants_chrome and channel is None:
+        if wants_chrome and channel is None and executable_path is None:
             msg = (
                 "Profile requests the 'chrome' browser strategy "
                 "(.gflow_browser_strategy=chrome) but Playwright's 'chrome' channel is "
@@ -302,15 +352,14 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
                 "Playwright's bundled Chromium. On macOS the bundled Chromium cannot "
                 "decrypt cookies written by real Chrome (Keychain 'Chrome Safe Storage'), "
                 "yielding a logged-out session and an HTTP 401 at project.createProject. "
-                "Install Google Chrome in its default location, "
-                "then retry; or re-run `gflow auth login` to re-capture the session."
+                "Install Google Chrome in its default location, set CHROME_BINARY to the "
+                "browser you sign in with, then retry; or re-run `gflow auth login` to "
+                "re-capture the session."
             )
-            if sys.platform == "darwin":
-                raise ConfigurationError(msg)
-            logger.warning("client.chrome_strategy_downgraded", detail=msg)
+            raise ConfigurationError(msg)
         # #477: refuse a bundled-Chromium open of a profile last written by a
         # newer Chromium — downgrade cleanup can shred the session store.
-        ensure_profile_engine_compatible(self.profile_dir, channel)
+        ensure_profile_engine_compatible(self.profile_dir, channel, executable_path=executable_path)
 
     async def _preread_flow_session_cookies(self) -> None:
         """#222: read the profile's Flow cookies BEFORE the headed generation
@@ -390,7 +439,10 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         if flow_cookie is not None:
             return  # context loaded the session cookie — nothing to seed
         if not self._preread_flow_cookies:
-            logger.warning("client.context_cookie_seed_unavailable")
+            # The labs cookie is absent by design on an account Flow serves on
+            # flow.google.com (#1400); only a jar without that session is a warning.
+            log = logger.info if has_migrated_app_session(cookies) else logger.warning
+            log("client.context_cookie_seed_unavailable")
             return
         try:
             await self._context.add_cookies(
@@ -407,6 +459,22 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         except Exception as exc:  # noqa: BLE001 — seeding must never break the launch
             logger.warning("client.context_cookie_seed_error", error=type(exc).__name__)
 
+    async def _acquire_lease(self) -> None:
+        """Take the profile lease, unless this client already holds it."""
+        if self._lease is None:
+            try:
+                # aacquire so a #478 opt-in wait polls with asyncio.sleep instead
+                # of blocking the event loop (daemon tasks share it).
+                self._lease = await ProfileLease(self.profile_dir).aacquire()
+            except ProfileLockedError as exc:
+                # Metadata-only incident BEFORE any Chrome exists (S07); the
+                # partial-setup guard's _close_browser_resources finalizes it.
+                if self._recorder is not None:
+                    ref = await self._recorder.capture_metadata_only(exc, phase="profile_lease")
+                    if ref is not None and exc.incident_ref is None:
+                        exc.incident_ref = ref
+                raise
+
     async def _enter_setup(self) -> None:
         """Body of __aenter__ after the Playwright driver starts.
 
@@ -422,32 +490,22 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         if self._recorder is not None:
             self._recorder.note_har_pre_launch(self.settings.har_path)
         # Own the profile BEFORE Chrome launches. Acquire here (not earlier):
-        # _preread_flow_session_cookies above may itself momentarily own a
+        # _preread_flow_session_cookies (run by __aenter__ just before) may itself momentarily own a
         # headless context on this profile (its cookie-decrypt fallback), which
         # takes and releases its own lease first — acquiring earlier would make
         # this a same-process double-acquire. Contention raises ProfileLockedError
         # (exit 11) here, before any Chrome process starts.
-        try:
-            # aacquire so a #478 opt-in wait polls with asyncio.sleep instead
-            # of blocking the event loop (daemon tasks share it).
-            self._lease = await ProfileLease(self.profile_dir).aacquire()
-        except ProfileLockedError as exc:
-            # Metadata-only incident BEFORE any Chrome exists (S07); the
-            # partial-setup guard's _close_browser_resources finalizes it.
-            if self._recorder is not None:
-                ref = await self._recorder.capture_metadata_only(exc, phase="profile_lease")
-                if ref is not None and exc.incident_ref is None:
-                    exc.incident_ref = ref
-            raise
+        await self._acquire_lease()
         # Guard AFTER the lease (#478 review): during an opt-in lease wait the
         # holder rewrites 'Last Version' exactly as it releases, so a
         # pre-wait check would validate a stale value (TOCTOU). A raise here
         # is safe post-acquire: the partial-setup leak guard releases the
         # lease via _close_browser_resources.
-        self._log_and_guard_launch(kwargs)
+        await asyncio.to_thread(self._log_and_guard_launch, kwargs)
         # We own the profile now — one-time Windows DACL sweep for profiles
         # created before #472 (marker-gated stat afterwards; no-op off Windows).
         ensure_profile_hardened(self.profile_dir)
+        disable_translate_offer(self.profile_dir)
         self._context = await self._launch_persistent_context(kwargs)
         # Attach journal listeners BEFORE any navigation/submission that can
         # produce relevant traffic (design §6.2 step 2, S30).
@@ -546,6 +604,9 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
             if (in_use := profile_in_use_error(exc, self.profile_dir)) is not None:
                 raise in_use from exc
             raise
+        if not kwargs.get("headless", False):
+            hide_offscreen_window_on_macos(self.profile_dir, self.settings.browser_window_position)
+        return context
 
     async def _open_page_pool(self, n: int) -> list[Page]:
         """Open ``n`` Pages in the context, reusing the default Page as slot 0."""
@@ -638,14 +699,22 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         # _close_browser_resources is fully guarded internally and always resets
         # the pool fields (even if context.close raises), so the client is left
         # in a clean state without a separate finally block here.
-        await self._close_browser_resources()
-        if self._owns_transport and self.transport is not None:
-            try:
-                await self.transport.teardown()
-            except Exception:
-                logger.warning("transport_teardown_error", exc_info=True)
+        try:
+            if self._owns_transport and self.transport is not None:
+                try:
+                    await self.transport.teardown()
+                except Exception:
+                    logger.warning("transport_teardown_error", exc_info=True)
+        finally:
+            await self._close_browser_resources(release_lease=True)
 
-    async def _close_browser_resources(self) -> None:
+    def _release_lease(self) -> None:
+        """Release the profile lease if held."""
+        if self._lease is not None:
+            self._lease.release()
+            self._lease = None
+
+    async def _close_browser_resources(self, *, release_lease: bool = True) -> None:
         """Close the BrowserContext and stop the Playwright driver, best-effort.
 
         Shared by :meth:`__aexit__` and :meth:`__aenter__`'s partial-setup
@@ -658,7 +727,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         skip the lease release in ``finally``. The original cancellation is
         captured and re-raised LAST, after every ownership-release step has run.
         Teardown order: (4) close context/browser -> stop driver;
-        (6) release the profile lease.
+        (6) release the profile lease if release_lease is True.
         """
         # Stop accepting incident events and detach listeners BEFORE the
         # context closes — late callbacks become no-ops (design §6.2 step 7).
@@ -754,17 +823,148 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
             self._context = None
             self._pw = None
             self._stealth = None
-            # Release the profile lease LAST — after the context is closed and
-            # the driver stopped — so the profile dir is genuinely free before
-            # another process can acquire it (D3 release ordering). release() is
-            # idempotent and never unlinks the lock file.
-            if self._lease is not None:
-                self._lease.release()
-                self._lease = None
+            if release_lease:
+                self._release_lease()
         # Re-raise the original cancellation only after teardown completed, so a
         # cancelled close still stopped Playwright and released the lease.
         if cancelled is not None:
             raise cancelled
+
+    async def relaunch(
+        self, visibility: BrowserVisibility, *, unless_since: int | None = None
+    ) -> None:
+        """Relaunch the browser process under the held profile lease.
+
+        Checks the display before touching anything, so a refused headed launch
+        leaves the client intact. Then, inside ``transport.quiesce()`` when the
+        transport has one, waits for every pool page to check back in, closes the
+        context and driver, and launches a fresh browser at ``visibility``
+        without releasing the lease. Relaunches are serialised; a page checkout
+        arriving meanwhile waits for the new pool (or the failure). Each completed
+        relaunch increments ``relaunch_generation`` before the gate reopens.
+
+        ``unless_since`` is the generation a caller saw when its attempt started: when a
+        relaunch has completed since, the fresh process already exists and nothing is done,
+        so concurrent refusals in one window cost one relaunch.
+
+        A failure marks the client unusable and raises :class:`RelaunchFailed`;
+        a cancellation marks it unusable, closes best-effort and is re-raised.
+        Either way the lease stays held until ``__aexit__``.
+        """
+        async with self._relaunch_lock:
+            if self._unusable:
+                raise RelaunchFailed("FlowApiClient is unusable after a failed browser relaunch")
+            if unless_since is not None and self.relaunch_generation != unless_since:
+                logger.info("client.relaunch_skipped", generation=self.relaunch_generation)
+                return
+            if self._lease is None:
+                raise RuntimeError(
+                    "FlowApiClient.relaunch() requires an active entered client holding a lease"
+                )
+            if not self._owns_transport:
+                raise ConfigurationError(
+                    "FlowApiClient cannot relaunch with a caller-owned transport: it was set "
+                    "up on the current browser page and would be left on a closed context. "
+                    "Pass a transport name instead of an instance.",
+                )
+            _check_display_server(visibility)
+            quiesce = (
+                self.transport.quiesce()
+                if isinstance(self.transport, SupportsQuiesce)
+                else contextlib.nullcontext()
+            )
+            # Lock order: quiesce first, then the old transport's page lock (a mint holds that
+            # lock inside a gate slot). Holding it lets a running UI fallback finish before
+            # the teardown, and makes one queued behind it find its transport torn down.
+            page_lock = getattr(self.transport, "_generate_lock", None)
+            if not isinstance(page_lock, asyncio.Lock):
+                page_lock = contextlib.nullcontext()
+            self._relaunch_gate.clear()
+            try:
+                async with quiesce, page_lock:
+                    await self._drain_and_relaunch(visibility)
+                    self.relaunch_generation += 1
+            finally:
+                self._relaunch_gate.set()
+
+    async def _drain_page_pool(self) -> None:
+        """Wait until every pool page is checked back in."""
+        if self._page_queue is None:
+            return
+        for _ in self._pages:
+            await self._page_queue.get()
+
+    async def _drain_and_relaunch(self, visibility: BrowserVisibility) -> None:
+        try:
+            await self._drain_page_pool()
+            if self.transport is not None:
+                try:
+                    await self.transport.teardown()
+                except Exception:
+                    logger.warning("transport_teardown_error", exc_info=True)
+            await self._close_browser_resources(release_lease=False)
+            self.visibility = visibility
+            self.headless = visibility == BrowserVisibility.HEADLESS
+            # The old recorder was frozen by the close; journal the new browser afresh.
+            self._recorder = IncidentRecorder(self.settings)
+            engine = active_engine()
+            log_engine_selected(engine)
+            if engine == BrowserEngine.PATCHRIGHT:
+                self._pw = await resolve_async_playwright(engine)().start()
+            else:
+                self._pw = await async_playwright().start()
+            await self._enter_setup()
+        except Exception as exc:
+            self._unusable = True
+            await self._close_after_failed_relaunch()
+            raise RelaunchFailed(f"Browser relaunch failed: {exc}") from exc
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            self._unusable = True
+            await self._close_after_failed_relaunch()
+            raise
+
+    async def _close_after_failed_relaunch(self) -> None:
+        """Best-effort close that keeps the lease; never masks the original error."""
+        try:
+            await self._close_browser_resources(release_lease=False)
+        except (Exception, asyncio.CancelledError):  # the caller re-raises the original
+            logger.warning("client.relaunch_cleanup_error", exc_info=True)
+
+    async def set_archived_media(
+        self, media_id: str, project_id: str, *, archived: bool
+    ) -> dict[str, Any]:
+        """Move or restore a media item in Flow's restorable Trash via pGCYOe.
+
+        Operates via browser page-context evaluation when the direct wire path
+        falls back.
+        """
+        from gflow_cli.api.transports import _media_trash_wire  # noqa: PLC0415
+
+        page = await self._checkout_page()
+        try:
+            return await _media_trash_wire.page_set_archived(
+                page, media_id, project_id, archived=archived
+            )
+        finally:
+            self._checkin_page(page)
+
+    async def read_composer(self, project_id: str) -> str:
+        """Which composer Flow serves on ``project_id``, no click on the project page (#1386)."""
+        from gflow_cli.api.transports import _mc_agent_mode  # noqa: PLC0415
+
+        page = await self._checkout_page()
+        try:
+            return await _mc_agent_mode.probe_composer(page, project_id)
+        finally:
+            self._checkin_page(page)
+
+    async def trash_media(self, media_id: str, project_id: str) -> dict[str, Any]:
+        """Move a media item to Flow's restorable Trash via pGCYOe."""
+        return await self.set_archived_media(media_id, project_id, archived=True)
+
+    async def restore_media(self, media_id: str, project_id: str) -> dict[str, Any]:
+        """Restore a media item from Flow's Trash via pGCYOe."""
+        return await self.set_archived_media(media_id, project_id, archived=False)
 
     async def health_check(self) -> bool:
         """Return True if the browser context is alive and on a Google domain.

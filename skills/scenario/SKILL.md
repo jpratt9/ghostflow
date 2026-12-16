@@ -70,7 +70,7 @@ Google Flow ships a UI update that renames or restructures a selector anchor.
 `FRAME_SLOTS_STRUCT` matches zero elements (the PR #70 regression). The
 structural-first tier matches but selects the wrong element (e.g., two elements
 matching `div[type='button'][aria-haspopup='dialog']` after Flow adds a new
-dialog button). A non-English locale is used (e.g. `GFLOW_CLI_LOCALE=pt-BR` or a Brazilian Google account) and single-language English text selectors fail because they lack Tier 1 structural anchors (`a[href*='changelog']`, `button:has(i:text('close'))`) or Tier 2 multi-locale text cascades. A new locale is used whose CMP dialog is not in
+dialog button). A non-English locale is used (e.g. `GFLOW_CLI_LOCALE=pt-BR` or a Brazilian Google account) and a text-label selector fails because it is not a structural anchor (`a[href*='changelog']`, `button:has(i:text('close'))`); per AGENTS.md § Locale-Invariance Discipline the fix is a structural anchor, never a multi-locale text cascade. A new locale is used whose CMP dialog is not in
 `_ONBOARDING_TEXT_SELECTORS`. The `--lang=en-US` Chromium arg is removed before
 `IMAGE_MODEL_OPTION_SELECTORS` is converted to structural anchors.
 
@@ -157,10 +157,10 @@ them here, scenario's job is only to name the MCP cases that need scenarios.
 
 ## Artifact location
 
-Write the analysis to **`docs/superpowers/plans/<YYYY-MM-DD>-<feature-slug>/SCENARIO.md`**
-(same directory the subsequent `/gflow:plan` writes its `PLAN.md` into) and commit it
-with the plan on the feature branch. Established by the image-upscale (#171) and
-locale-selectors (#170) cycles — do not leave the analysis only in conversation.
+Write the analysis to **`.local/plans/<YYYY-MM-DD>-<feature-slug>/SCENARIO.md`** in the main
+checkout (the directory the subsequent `/gflow:plan` writes its `PLAN.md` into). It is not
+committed: see the rule paragraph in AGENTS.md § Standard Workflow Sequence. Do not leave the analysis only in
+conversation either; the tests cite its scenario numbers in their own words, never its path.
 
 ## Output format
 

@@ -22,6 +22,7 @@ class OperationKind(StrEnum):
     T2V = "t2v"
     I2V = "i2v"
     R2V = "r2v"
+    EDIT = "edit"
     EXTEND = "extend"
     SCENE_CREATE = "scene_create"
     CHARACTER = "character"
@@ -161,6 +162,7 @@ class LocalFileRecord:
     storage_provider: str | None = None  # "gcs" | "s3" | None (= local)
     cloud_uri: str | None = None  # gs://bucket/key or s3://bucket/key
     created_at: str | None = None
+    superseded_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -172,7 +174,7 @@ class SceneRecord:
     total_duration: float | None
     source: str
     # Local path of the rendered extended video (server-side concat output),
-    # when `gflow scene create --output` was used. None = compose-only.
+    # when `gflow scene create --out-file` was used. None = compose-only.
     output_path: str | None = None
     created_at: str | None = None
 
@@ -225,6 +227,7 @@ class AssetLookup:
     local_files: list[LocalFileRecord]
     metadata_json: JsonObject
     seed: int | None = None
+    status: str = ""
 
 
 @dataclass(frozen=True)

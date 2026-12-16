@@ -1,9 +1,13 @@
+---
+description: "From install to your first AI-generated Google Flow image in about five minutes with gflow-cli, or hand the whole setup to your AI assistant."
+---
+
 # Onboarding
 
 From install to your first AI-generated image in about 5 minutes — or hand the whole thing to your AI assistant.
 
 !!! warning "Before you begin"
-    gflow-cli is **alpha and reverse-engineered — not affiliated with Google**. It drives a headed browser on *your own* Google Flow session — treat it as your own account risk. It works with any Google account that has Flow access, and every generation bills your account.
+    gflow-cli is an **independent project, not affiliated with Google**. It drives a browser on *your own* Google Flow session — treat it as your own account risk. It works with any Google account that has Flow access, and every video generation bills your Flow credits (images spend none but count against a daily image quota).
 
 ## Prerequisites
 
@@ -35,7 +39,7 @@ gflow --version
 ```
 
 ```
-gflow, version 0.41.0
+gflow, version X.Y.Z
 ```
 
 ---
@@ -64,7 +68,7 @@ On first run, the profile is created as `default` then auto-renamed to your emai
 
 ### Your first image
 
-Generate a text-to-image with the `--tool creative-director` flag, which expands your prompt with Google's 5-component formula before any credits are spent.
+Generate a text-to-image with the `--tool creative-director` flag, which expands your prompt with Google's 5-component formula before any credits are spent. Prompt tools call an LLM, so set `GFLOW_CLI_LLM_API_KEY` first ([configuration](CONFIGURATION.md#gflow_cli_llm_api_key)).
 
 ```bash
 gflow image t2i \
@@ -75,10 +79,10 @@ gflow image t2i \
 ```
 Flow project created: project/abc123
 Generating images…
-✓ out/images/2026-07-20/8f3a1b2c_1.png
+✓ ~/Downloads/gflow-cli/images/2026-07-20/8f3a1b2c_1.png
 ```
 
-Files are saved to the output directory automatically — by default `./out/images/`. Route outputs to S3, MinIO, or GCS with [external storage](EXTERNAL_STORAGE.md).
+Files are saved to the output directory automatically — by default `~/Downloads/gflow-cli/images/`. Route outputs to S3, MinIO, or GCS with [external storage](EXTERNAL_STORAGE.md).
 
 ### Turn it into a video
 
@@ -86,17 +90,17 @@ Turn that still into an 8-second Veo clip. This step costs 1 Veo credit.
 
 ```bash
 gflow video i2v \
-  out/images/2026-07-20/8f3a1b2c_1.png \
+  ~/Downloads/gflow-cli/images/2026-07-20/8f3a1b2c_1.png \
   "slow cinematic push-in" \
   --aspect 9:16
 ```
 
 ```
 Generating video… (~60-90s)
-✓ out/videos/2026-07-20/9e4d7f2a.mp4
+✓ ~/Downloads/gflow-cli/videos/2026-07-20/9e4d7f2a.mp4
 ```
 
-Video outputs land in `./out/videos/`.
+Video outputs land in `~/Downloads/gflow-cli/videos/`.
 
 ---
 
@@ -157,7 +161,7 @@ Another process holds this profile directory.
 
 ## Let your assistant drive it
 
-Everything above, an agent can do for you. Start the MCP server and point Claude, Cursor, or Copilot at it.
+Everything above, an agent can do for you. Start the MCP server and point Claude Code, Cursor, Codex, or VS Code at it.
 
 ```bash
 gflow mcp run

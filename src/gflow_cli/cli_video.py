@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,47 +17,100 @@ from rich.console import Console
 
 from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
+    OutputFormat,
     _make_provider_dir,
     _resolve_profile,
     _validate_project_id,
     apply_tool_option,
+    attach_result_warnings,
+    browser_visibility_option,
     default_project,
+    ensure_project,
+    no_max_credits_option,
+    out_file_option,
+    output_format_option,
+    prompt_not_image,
+    refuse_image_prompts,
+    reported_on_failure,
+    resolve_max_credits,
     run_with_handlers,
+    same_frame,
     set_interrupt_context,
     slugify_project_name,
+    spends_credits,
     tool_option,
+    ui_surface_visibility,
+    video_client_visibility,
+    video_route,
 )
 from gflow_cli.api import video_extend
 from gflow_cli.api.client import FlowApiClient
+from gflow_cli.api.credit_cap import (
+    enforce_credit_cap,
+)
 from gflow_cli.api.extend_chain import run_extend_chain
+from gflow_cli.api.image import recorded_in_project
 from gflow_cli.api.transports import migrated_extend
 from gflow_cli.api.transports._common import migrated_route
 from gflow_cli.api.video import (
     I2V_DEFAULT_MODEL,
     VideoModel,
     is_media_uuid,
+    is_video_file,
     reference_cap_for,
     validate_duration_for_model,
 )
+from gflow_cli.cli_video_captions import captions, transcribe
+from gflow_cli.cli_video_edit import edit
+from gflow_cli.cli_video_extend import (
+    labs_unported_extend_refusal,
+    make_migrated_extend_on_started,
+    refuse_unported_extend,
+    resolve_extend_project,
+    resolve_extend_source,
+    validate_extend_refs,
+)
+from gflow_cli.cli_video_reporting import (
+    _chain_json,
+    _emit_chain_result,
+    _emit_extend_session_result,
+    _emit_video_result,
+    _free_rerender_hint,
+    _print_chain_plan,
+    _print_extend_plan,
+    _record_migrated_extend,
+    _relocate_and_record_completed_video,
+    _report_migrated_extend,
+)
+from gflow_cli.cli_video_upscale import upscale
 from gflow_cli.config import UiMode, get_settings
-from gflow_cli.data.models import AssetKind, OperationKind
+from gflow_cli.data.models import AssetKind, AssetLookup, OperationKind
 from gflow_cli.data.recorder import OperationRecorder, record_failed_operation_safe
 from gflow_cli.data.repository import DataRepository, verified_local_path
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import (
     ConfigurationError,
     DataStoreError,
-    FlowApiError,
     GFlowError,
     SceneConcatError,
 )
 from gflow_cli.image_batch import resolve_jitter_range
+from gflow_cli.paths import (
+    chain_clip_relocator,
+    extend_output_path,
+)
+from gflow_cli.services.provider_media import refuse_provider_media
+from gflow_cli.services.video_assembly import (
+    assemble_videos,
+    assembly_result_payload,
+    resolve_assembly_input,
+)
 from gflow_cli.storage import cloud_info_from_path, refuse_cloud_storage_for_local_file
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from gflow_cli.api.video_extend import ExtendStarted
+    from gflow_cli.api.video import VideoResult
     from gflow_cli.chain import ChainLinkSpec
     from gflow_cli.tools.invocation import AppliedTool
 
@@ -104,6 +158,15 @@ _resolution_option = click.option(
     ),
 )
 
+_max_credits_option = click.option(
+    "--max-credits",
+    type=click.IntRange(min=0),
+    default=None,
+    help=(
+        "Refuse before submit if Flow's quote exceeds this cap (default: GFLOW_CLI_MAX_CREDITS)."
+    ),
+)
+
 
 def _warn_persistence_failed_after_success(
     *,
@@ -135,7 +198,9 @@ def _shared_gen_tail_options(f: Any) -> Any:
     for opt in reversed(
         (
             click.option("--profile", default=None, help="Profile name (overrides default)."),
-            tool_option,
+            _max_credits_option,
+            no_max_credits_option,
+            tool_option("video"),
             _project_option,
             _project_name_option,
             click.option(
@@ -145,20 +210,10 @@ def _shared_gen_tail_options(f: Any) -> Any:
                 type=click.Path(file_okay=False, path_type=Path),
                 help="Directory to save the generated mp4. Defaults to tmp/.",
             ),
-            click.option(
-                "-o",
-                "--output",
-                "output_file",
-                default=None,
-                type=click.Path(dir_okay=False, path_type=Path),
+            out_file_option(
                 help="Explicit output file path for the generated asset.",
             ),
-            click.option(
-                "--json",
-                "as_json",
-                is_flag=True,
-                help="Emit a machine-readable JSON result instead of Rich output.",
-            ),
+            output_format_option(has_out_file=True),
         )
     ):
         f = opt(f)
@@ -241,44 +296,6 @@ def _reject_duration_without_control(
         raise click.UsageError(f"{named}: {exc}") from exc
 
 
-def _relocate_single_video(item: Any, target: Path) -> Any:
-    from dataclasses import replace
-    from typing import cast
-
-    local_p = cast("Path | None", getattr(item, "local_path", None))
-    if local_p is None or not local_p.exists():
-        return item
-    if local_p != target:
-        import shutil
-
-        # shutil.move, not Path.replace: a rename across mounts raises EXDEV (#1114).
-        shutil.move(local_p, target)
-        return replace(item, local_path=target)
-    return item
-
-
-def _relocate_video_output(result: Any, output_file: Path | None) -> Any:
-    if output_file is None:
-        return result
-    from typing import cast
-
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(result, (list, tuple)):
-        items = cast("tuple[Any, ...] | list[Any]", result)
-        relocated: list[Any] = []
-        is_single = len(items) == 1
-        for i, item in enumerate(items, start=1):
-            target = (
-                output_file
-                if is_single
-                else output_file.parent / f"{output_file.stem}_{i}{output_file.suffix}"
-            )
-            relocated.append(_relocate_single_video(item, target))
-        return relocated
-
-    return _relocate_single_video(result, output_file)
-
-
 async def _generate_and_report(
     request: Any,
     *,
@@ -288,6 +305,7 @@ async def _generate_and_report(
     output_file: Path | None = None,
     command: str = "video",
     as_json: bool = False,
+    output_format: str = "table",
     project_id: str | None = None,
     project_name: str | None = None,
     tool_specs: tuple[str, ...] = (),
@@ -305,18 +323,22 @@ async def _generate_and_report(
     from gflow_cli.api.video import VideoStarted
 
     settings = get_settings()
+    is_json = as_json or output_format == OutputFormat.JSON.value
+    quiet_output = is_json or output_format == OutputFormat.ID.value
     if output_file is not None:
-        refuse_cloud_storage_for_local_file(settings.storage_uri, "-o/--output")
-    if not as_json:
+        refuse_cloud_storage_for_local_file(settings.storage_uri, "--out-file")
+    if not quiet_output:
         console.print("[dim]Generating video — this takes ~2 minutes…[/dim]")
     recorder = OperationRecorder.open(settings)
     started_media_ids: list[str] = []
+    title_warnings: list[dict[str, str]] = []  # #1804
     try:
-        async with FlowApiClient(profile_dir=profile_dir, out_dir=out_dir) as client:
-            if project_id is None and project_name is not None:
-                p_info = await client.create_project(title=project_name)
-                project_id = p_info.project_id
-
+        visibility = await video_client_visibility(settings, profile_dir, request=request)
+        async with FlowApiClient(
+            profile_dir=profile_dir, out_dir=out_dir, visibility=visibility
+        ) as client:
+            if project_name is not None:
+                project_id, title_warnings = await ensure_project(client, project_id, project_name)
             # Resolve @-mentions and expand --tool specs (shared helper).
             from gflow_cli.services.mentions import resolve_and_apply
 
@@ -326,7 +348,7 @@ async def _generate_and_report(
                 path="video",
                 project_id=project_id,
                 tool_specs=tool_specs,
-                quiet=as_json,
+                quiet=quiet_output,
             )
 
             def on_started(started: VideoStarted) -> None:
@@ -345,12 +367,8 @@ async def _generate_and_report(
                         local_path=None,
                     )
 
-            # #546 rename self-healing: on an i2v frame picker miss the
-            # transport re-fetches the project listing for the CURRENT name.
-            # Shared bridge with the image path; None when there is no project
-            # id (t2v scratch projects) — today's behavior then holds. The
-            # kwarg is passed only when a resolver exists, so duck-typed
-            # client fakes keep their pre-#546 signatures.
+            # #546: refresh project names after a picker miss; omit the kwarg
+            # without a resolver to preserve compatibility with client fakes.
             from gflow_cli.cli_image import wire_refresh_resolver
 
             name_resolver = wire_refresh_resolver(
@@ -368,27 +386,20 @@ async def _generate_and_report(
                 **resolver_kw,
             )
 
-        result = _relocate_video_output(result, output_file)
-
-        try:
-            recorder.record_completed_video(
-                profile_name=profile_name,
-                _profile_dir=profile_dir,
-                request=request,
-                result=result,
-                cloud_storage_info=(
-                    cloud_info_from_path(result.local_path)
-                    if result.local_path is not None
-                    else None
-                ),
-            )
-        except DataStoreError as exc:
-            _warn_persistence_failed_after_success(
-                exc=exc,
-                flow_media_id=result.status.media_id,
-                local_path=result.local_path,
-            )
+        result = _relocate_and_record_completed_video(
+            recorder,
+            profile_name=profile_name,
+            profile_dir=profile_dir,
+            request=request,
+            result=result,
+            output_file=output_file,
+            on_error=lambda exc, res: _warn_persistence_failed_after_success(
+                exc=exc, flow_media_id=res.status.media_id, local_path=res.local_path
+            ),
+            cloud_info_fn=cloud_info_from_path,
+        )
     except Exception as exc:
+        attach_result_warnings(exc, title_warnings)  # #1804/#1820: whatever step failed
         # #341: persist the failure before re-raising — the STARTED row (if
         # on_started fired) is updated to FAILED, else a fresh row is inserted.
         record_failed_operation_safe(
@@ -406,22 +417,15 @@ async def _generate_and_report(
     finally:
         recorder.close()
 
-    if as_json:
-        json_output.emit(json_output.video_result(command=command, request=request, result=result))
-        if not result.status.succeeded:
-            raise SystemExit(1)
-        return
-
-    if not result.status.succeeded:
-        reasons = (
-            ", ".join(result.status.failure_reasons)
-            or result.status.error_message
-            or "unknown reason"
-        )
-        console.print(f"[red]Video generation failed:[/red] {reasons}")
-        raise SystemExit(1)
-
-    console.print(f"[bold green]Saved:[/bold green] {result.local_path}")
+    _emit_video_result(
+        command=command,
+        request=request,
+        result=result,
+        output_format=output_format,
+        is_json=is_json,
+        console=console,
+        warnings=title_warnings,
+    )
 
 
 async def _run_t2v(
@@ -437,6 +441,7 @@ async def _run_t2v(
     resolution: str | None = None,
     count: int = 1,
     as_json: bool = False,
+    output_format: str = "table",
     reference_entities: tuple[str, ...] = (),
     reference_entity_names: tuple[str, ...] = (),
     original_prompt: str | None = None,
@@ -445,6 +450,7 @@ async def _run_t2v(
     project_name: str | None = None,
     tool_specs: tuple[str, ...] = (),
     ui_mode: UiMode | None = None,
+    max_credits: int | None = None,
 ) -> None:
     from gflow_cli.api.video import Aspect, GenerateVideoRequest, Mode, VideoModel
 
@@ -462,6 +468,7 @@ async def _run_t2v(
         original_prompt=original_prompt,
         tool=tool,
         ui_mode=ui_mode,
+        max_credits=resolve_max_credits(max_credits, get_settings().max_credits),
     )
 
     await _generate_and_report(
@@ -472,6 +479,7 @@ async def _run_t2v(
         output_file=output_file,
         command="video t2v",
         as_json=as_json,
+        output_format=output_format,
         project_id=project_id,
         project_name=effective_title,
         tool_specs=tool_specs,
@@ -480,15 +488,9 @@ async def _run_t2v(
 
 @dataclass(frozen=True)
 class _I2VParams:
-    """Bundles image-to-video generation options for :func:`_run_i2v`.
+    """Bundles image-to-video generation options for :func:`_run_i2v` (mirrors `I2IParams`)."""
 
-    Separating these from the profile/output/count fields keeps the function
-    signature below Sonar's 13-parameter limit (S107) while preserving every
-    CLI option. Mirrors `cli_image.py`'s `_I2IParams`.
-    """
-
-    # Exactly one of image/image_ref_id (and end_frame/end_frame_ref_id) per
-    # slot — split by _classify_frame, enforced by the GenerateVideoRequest DTO.
+    # Exactly one of image/image_ref_id (and end_frame/end_frame_ref_id) per slot.
     image: str | None
     prompt: str
     aspect: str
@@ -500,39 +502,48 @@ class _I2VParams:
     resolution: str | None = None
     original_prompt: str | None = None
     tool: AppliedTool | None = None
-    # Picker project-menu display-name override (#287): the media picker's
-    # library is per-project and its project menu lists NAMES, not ids.
-    project_name: str | None = None
-    # Browser-picker search keys resolved from the catalog. UUID remains the
-    # exact tile identity after its Flow display name surfaces candidates.
+    project_name: str | None = None  # picker project-menu display-name override (#287)
+    # Catalog-resolved picker search keys; UUID remains exact tile identity.
     image_ref_display_name: str = ""
     end_frame_ref_display_name: str = ""
     image_ref_local_path: Path | None = None
     end_frame_ref_local_path: Path | None = None
     image_ref_local_sha256: str = ""
     end_frame_ref_local_sha256: str = ""
+    image_ref_in_project: bool = False
+    end_frame_ref_in_project: bool = False
     reference_entities: tuple[str, ...] = ()
     reference_entity_names: tuple[str, ...] = ()
-    # Requested Flow UI arm (#299); agentic is rejected at the CLI edge.
-    ui_mode: UiMode | None = None
+    ui_mode: UiMode | None = None  # requested Flow UI arm (#299); agentic rejected at CLI edge
+    max_credits: int | None = None
+
+
+def _record_frame_asset_meta(
+    media_id: str,
+    asset: AssetLookup,
+    out: tuple[dict[str, str], dict[str, tuple[Path, str]], dict[str, str]],
+) -> None:
+    display_names, local_files, project_ids = out
+    display_name = asset.metadata_json.get("display_name")
+    if isinstance(display_name, str) and display_name:
+        display_names[media_id] = display_name
+    if asset.flow_project_id:
+        project_ids[media_id] = asset.flow_project_id
+    for local_file in asset.local_files:
+        if (path := verified_local_path(local_file)) is not None:
+            assert local_file.sha256 is not None
+            local_files[media_id] = (path, local_file.sha256)
+            break
 
 
 def _media_picker_metadata(
     media_ids: Sequence[str | None], profile_name: str
-) -> tuple[dict[str, str], dict[str, tuple[Path, str]]]:
-    """Resolve UUID frames to picker names and extant local fallbacks.
-
-    The CLI owns catalog access; the transport receives only the name used to
-    filter the browser picker and still verifies the exact UUID in the result
-    tile's thumbnail URL. Agentic, redacted-history, and legacy rows may lack a
-    name; their exact recorded image bytes are the bounded fallback. Best-effort:
-    unknown/non-image assets and an unavailable catalog produce no entry.
-    """
+) -> tuple[dict[str, str], dict[str, tuple[Path, str]], dict[str, str]]:
+    """Best-effort catalog lookup of picker names, local fallbacks, and project ids."""
     ids = tuple(media_id for media_id in media_ids if media_id)
     if not ids:
-        return {}, {}
-    display_names: dict[str, str] = {}
-    local_files: dict[str, tuple[Path, str]] = {}
+        return {}, {}, {}
+    out: tuple[dict[str, str], dict[str, tuple[Path, str]], dict[str, str]] = ({}, {}, {})
     try:
         with DataStore.open(get_settings().resolved_db_path()) as store:
             repo = DataRepository(store)
@@ -540,17 +551,10 @@ def _media_picker_metadata(
                 asset = repo.get_asset_by_flow_media_id(profile_name, media_id)
                 if asset is None or asset.kind is not AssetKind.IMAGE:
                     continue
-                display_name = asset.metadata_json.get("display_name")
-                if isinstance(display_name, str) and display_name:
-                    display_names[media_id] = display_name
-                for local_file in asset.local_files:
-                    if (path := verified_local_path(local_file)) is not None:
-                        assert local_file.sha256 is not None
-                        local_files[media_id] = (path, local_file.sha256)
-                        break
+                _record_frame_asset_meta(media_id, asset, out)
     except (DataStoreError, OSError) as exc:
         logger.debug("video.frame_ref_enrich_skipped", error=str(exc)[:120])
-    return display_names, local_files
+    return out
 
 
 async def _run_i2v(
@@ -562,6 +566,7 @@ async def _run_i2v(
     output_file: Path | None = None,
     count: int = 1,
     as_json: bool = False,
+    output_format: str = "table",
     project_id: str | None = None,
 ) -> None:
     from gflow_cli.api.video import (
@@ -572,16 +577,6 @@ async def _run_i2v(
         VideoModel,
     )
 
-    # Resolve the model with i2v-specific defaulting, BEFORE any paid call.
-    # No model/frame combination is rejected here any more: every current model
-    # carries both start-only and start+end i2v. omni-flash's start frame was
-    # wire-verified 2026-08-03 and its END frame on 2026-09-02 (#626) — two
-    # accounts, route-aborted at zero credits, both firing
-    # ``batchAsyncGenerateVideoStartAndEndImage`` with a non-null ``endImage``.
-    # A partial regression (Flow silently dropping the end frame back to the
-    # StartImage route) is caught post-submit by the transport's route
-    # backstop, which fails the run rather than bill for a clip that ignored
-    # the frame.
     resolved_model = VideoModel.from_cli(params.model)
     if resolved_model is None:
         resolved_model = I2V_DEFAULT_MODEL
@@ -605,12 +600,15 @@ async def _run_i2v(
         end_image_ref_local_path=params.end_frame_ref_local_path,
         start_image_ref_local_sha256=params.image_ref_local_sha256,
         end_image_ref_local_sha256=params.end_frame_ref_local_sha256,
+        start_image_ref_in_project=params.image_ref_in_project,
+        end_image_ref_in_project=params.end_frame_ref_in_project,
         project_name=params.project_name,
         reference_entities=params.reference_entities,
         reference_entity_names=params.reference_entity_names,
         original_prompt=params.original_prompt,
         tool=params.tool,
         ui_mode=params.ui_mode,
+        max_credits=resolve_max_credits(params.max_credits, get_settings().max_credits),
     )
     await _generate_and_report(
         request,
@@ -620,6 +618,7 @@ async def _run_i2v(
         output_file=output_file,
         command="video i2v",
         as_json=as_json,
+        output_format=output_format,
         project_id=project_id,
         project_name=effective_title,
     )
@@ -639,6 +638,7 @@ async def _run_r2v(
     count: int = 1,
     output_file: Path | None = None,
     as_json: bool = False,
+    output_format: str = "table",
     reference_entities: tuple[str, ...] = (),
     reference_entity_names: tuple[str, ...] = (),
     original_prompt: str | None = None,
@@ -646,6 +646,7 @@ async def _run_r2v(
     project_id: str | None = None,
     project_name: str | None = None,
     tool_specs: tuple[str, ...] = (),
+    max_credits: int | None = None,
 ) -> None:
     from gflow_cli.api.video import Aspect, GenerateVideoRequest, Mode, VideoModel
 
@@ -663,6 +664,7 @@ async def _run_r2v(
         reference_entity_names=reference_entity_names,
         original_prompt=original_prompt,
         tool=tool,
+        max_credits=resolve_max_credits(max_credits, get_settings().max_credits),
     )
 
     await _generate_and_report(
@@ -673,6 +675,7 @@ async def _run_r2v(
         output_file=output_file,
         command="video r2v",
         as_json=as_json,
+        output_format=output_format,
         project_id=project_id,
         project_name=effective_title,
         tool_specs=tool_specs,
@@ -703,40 +706,10 @@ def _resolve_chain_model(model: str | None) -> VideoModel:
             f"wire-verified for a single generation on 2026-08-03 (refs #125) "
             f"but has not been proven at chain scale, so chains stay on the "
             f"long-verified Veo 3.1 models (e.g. --model veo-lite). Single "
-            f"clips: `gflow video i2v --model omni-flash` is available."
+            f"clips: `gflow video i2v --model omni-1.2` is available."
         )
         raise ModelModeIncompatibilityError(detail=msg)
     return resolved
-
-
-def _print_chain_plan(
-    *,
-    links: Any,
-    model: VideoModel,
-    aspect: str,
-    skipped: int,
-    chain_id: str,
-) -> None:
-    """Render the resolved plan (used by --dry-run and the pre-spend summary)."""
-
-    typed_links: list[ChainLinkSpec] = list(links)
-    remaining = len(typed_links) - skipped
-    operation_noun = "operation" if remaining == 1 else "operations"
-    console.print(f"[bold]Chain plan[/bold] ([dim]{chain_id}[/dim])")
-    console.print(
-        f"  {len(typed_links)} link(s), aspect {aspect}, model {model.value}"
-        + (f" — {skipped} already completed, {remaining} to generate" if skipped else "")
-    )
-    console.print(f"  [yellow]{remaining} pending video {operation_noun}[/yellow]")
-    console.print(
-        "  Video operations may consume credits. Current cost varies by model, duration, "
-        "account tier, and Flow policy; check Google Flow before submitting."
-    )
-    for idx, spec in enumerate(typed_links):
-        mode = "t2v" if idx == 0 else "i2v"
-        link_model = spec.model.value if spec.model is not None else model.value
-        status = " [dim](done)[/dim]" if idx < skipped else ""
-        console.print(f"  [{idx}] {mode} · {link_model} · {spec.prompt!r}{status}")
 
 
 def _resolve_chain_resume(
@@ -746,21 +719,23 @@ def _resolve_chain_resume(
     settings: Any,
     profile_name: str,
     profile_dir: Path,
-) -> tuple[str, int]:
-    """Resolve the chain_id and number of already-completed links.
+) -> tuple[str, int, Path | None]:
+    """Resolve the chain_id, the number of already-completed links and the last one's clip.
 
     For a fresh run mints a new UUID.  For a resume, opens the chain recorder
     to count completed links and returns early (raises SystemExit via
     console.print + return sentinel) when the chain is already done.
-    Returns ``(chain_id, skipped)`` — callers check ``skipped >= len(links)``
-    themselves via the returned value; this helper raises nothing.
+    Returns ``(chain_id, skipped, seed_clip)`` — callers check ``skipped >= len(links)``
+    themselves. ``seed_clip`` seeds the first remaining link (#1300); a resume whose clip
+    is gone is refused here, before the cost prompt, rather than sent as an unseeded t2v.
     """
     import uuid
 
     from gflow_cli.data.chain_repo import ChainLinkRecorder
+    from gflow_cli.errors import FrameExtractionError
 
     if resume_from is None:
-        return str(uuid.uuid4()), 0
+        return str(uuid.uuid4()), 0, None
 
     chain_id = resume_from
     probe = ChainLinkRecorder.open(
@@ -770,10 +745,18 @@ def _resolve_chain_resume(
         chain_id=chain_id,
     )
     try:
-        skipped = len(probe.completed_links())
+        completed = probe.completed_links()
     finally:
         probe.close()
-    return chain_id, skipped
+    seed_clip = Path(completed[-1].local_path) if completed else None
+    if seed_clip is not None and not seed_clip.is_file():
+        raise FrameExtractionError(
+            detail=f"cannot resume chain {chain_id}: the clip of its last completed link, "
+            f"{seed_clip}, is missing, so the next link has nothing to continue from",
+            remediation_hint="Put the clip back at that path, or start a new chain.",
+            charged="no",
+        )
+    return chain_id, len(completed), seed_clip
 
 
 @dataclass(frozen=True)
@@ -791,6 +774,10 @@ class _ChainExecConfig:
     jitter: float
     chain_id: str
     as_json: bool
+    max_credits: int | None = None
+    relocate: Callable[[int, VideoResult], VideoResult] | None = None
+    start_index: int = 0
+    seed_clip: Path | None = None
 
 
 async def _execute_chain_links(
@@ -818,7 +805,7 @@ async def _execute_chain_links(
     chain_id = cfg.chain_id
     as_json = cfg.as_json
 
-    from gflow_cli.api.video import GenerateVideoRequest, VideoResult, VideoStarted
+    from gflow_cli.api.video import GenerateVideoRequest, VideoStarted
     from gflow_cli.errors import ChainPartialError
 
     # (request, media_id) pairs — matched by object IDENTITY in _on_link_failed.
@@ -900,6 +887,10 @@ async def _execute_chain_links(
             aspect=aspect_enum,
             seed_offset_ms=seed_offset,
             jitter=jitter,
+            relocate=cfg.relocate,
+            start_index=cfg.start_index,
+            seed_clip=cfg.seed_clip,
+            max_credits=cfg.max_credits,
         )
         return results, False, completed_paths
     except ChainPartialError as exc:
@@ -970,7 +961,9 @@ async def _run_chain(
     yes: bool,
     dry_run: bool,
     as_json: bool,
+    output_format: str = "table",
     tool_specs: tuple[str, ...] = (),
+    max_credits: int | None = None,
 ) -> None:
     """Drive a sequential last-frame I2V chain from a JSONL manifest.
 
@@ -1019,13 +1012,15 @@ async def _run_chain(
         )
         raise ChainManifestError(msg)
 
-    settings = get_settings()
+    effective_max_credits = resolve_max_credits(
+        max_credits, (settings := get_settings()).max_credits
+    )
     # ffmpeg reads each link's clip from disk to seed the next one (#1008).
     refuse_cloud_storage_for_local_file(settings.storage_uri, "video chain")
 
     # Resume: bind the prior chain_id and skip completed links so they are not
     # regenerated. A fresh run mints a new id.
-    chain_id, skipped = _resolve_chain_resume(
+    chain_id, skipped, seed_clip = _resolve_chain_resume(
         resume_from,
         links,
         settings=settings,
@@ -1049,17 +1044,23 @@ async def _run_chain(
             aspect=aspect,
             skipped=skipped,
             chain_id=chain_id,
+            max_credits=effective_max_credits,
         )
         console.print("[dim]--dry-run: no video operations submitted, no clips generated.[/dim]")
         return
 
-    if not as_json:
+    quiet_output = as_json or output_format in (
+        OutputFormat.JSON.value,
+        OutputFormat.ID.value,
+    )
+    if not quiet_output:
         _print_chain_plan(
             links=links,
             model=resolved_model,
             aspect=aspect,
             skipped=skipped,
             chain_id=chain_id,
+            max_credits=effective_max_credits,
         )
 
     if not yes:
@@ -1093,7 +1094,20 @@ async def _run_chain(
     partial = False
     results: list[Any] = []
     try:
-        async with FlowApiClient(profile_dir=profile_dir, out_dir=resolved_out_dir) as client:
+        # A chain with any UI clip launches headed for the whole run (SCENARIO.md row 34).
+        planned = chain_mod.planned_link_requests(
+            links=remaining_links,
+            model=resolved_model,
+            aspect=aspect_enum,
+            start_index=skipped,
+            max_credits=effective_max_credits,
+        )
+        visibility = await video_client_visibility(
+            settings, profile_dir, list(map(video_route, planned))
+        )
+        async with FlowApiClient(
+            profile_dir=profile_dir, out_dir=resolved_out_dir, visibility=visibility
+        ) as client:
             results, partial, _ = await _execute_chain_links(
                 chain_mod=chain_mod,
                 client=client,
@@ -1109,74 +1123,25 @@ async def _run_chain(
                     seed_offset=seed_offset,
                     jitter=jitter,
                     chain_id=chain_id,
-                    as_json=as_json,
+                    as_json=quiet_output,
+                    relocate=chain_clip_relocator(output_file),
+                    start_index=skipped,
+                    seed_clip=seed_clip,
+                    max_credits=effective_max_credits,
                 ),
             )
     finally:
         recorder.close()
         catalog_recorder.close()
 
-    if as_json:
-        json_output.emit(
-            _chain_json(
-                chain_id=chain_id,
-                results=results,
-                partial=partial,
-                completed_paths=[r.local_path for r in results],
-            )
-        )
-        return
-
-    console.print(f"[bold green]Chain complete:[/bold green] {len(results)} link(s)")
-    for r in results:
-        console.print(f"  [{r.index}] {r.local_path}")
-    console.print(f"[dim]Stitch into one file with `gflow scene` (chain_id {chain_id}).[/dim]")
-
-
-def _free_rerender_hint(project_id: str, profile: str, clips: list[str], *, resumed: bool) -> str:
-    """The `gflow scene create` command that renders this extend run without credits."""
-    refs = " ".join(clips) if clips else "<clip-workflow-id> ..."
-    command = (
-        f"gflow scene create --project {project_id} --profile {profile} {refs} --output <path>"
+    _emit_chain_result(
+        results=results,
+        chain_id=chain_id,
+        partial=partial,
+        output_format=output_format,
+        as_json=as_json,
+        console=console,
     )
-    if resumed:
-        return (
-            f"{command}. This run resumed a scene: put its earlier clips before these, in "
-            "the order and with the trims `gflow scene show` lists."
-        )
-    return command
-
-
-def _chain_json(
-    *,
-    chain_id: str,
-    results: list[Any],
-    partial: bool,
-    completed_paths: list[Path],
-    error: GFlowError | None = None,
-) -> dict[str, Any]:
-    """Machine-readable chain result payload."""
-    members = (
-        {"charged": error.charged, "next_action": error.resolved_next_action()}
-        if error is not None
-        else {}
-    )
-    return {
-        **members,
-        "status": "fail" if partial else "ok",
-        "command": "video chain",
-        "chain_id": chain_id,
-        "partial": partial,
-        "links": [
-            {
-                "index": r.index,
-                "media_id": r.media_id,
-                "local_path": str(r.local_path),
-            }
-            for r in results
-        ],
-        "completed_paths": [str(p) for p in completed_paths],
-    }
 
 
 @click.group()
@@ -1184,6 +1149,86 @@ def video() -> None:
     """Generate and manage videos via Google Flow Veo."""
 
 
+@spends_credits(False)
+@video.command(
+    "assemble",
+    short_help="Join local or catalog clips with optional audio tracks (credit-free).",
+    help=(
+        "Join local video files or catalog media IDs without contacting Flow. Output uses "
+        "the first clip's dimensions and frame rate. Clips with aspect ratios differing by more "
+        "than 1% are refused; same-ratio clips can be resized. Existing outputs are refused, "
+        "except an empty leftover older than 60 s from an interrupted run, which is cleared."
+    ),
+)
+@click.argument("clips", nargs=-1, required=True)
+@click.option("--music", type=str, help="Local music audio file.")
+@click.option("--voiceover", type=str, help="Local voiceover audio file.")
+@click.option("--clip-volume", type=click.FloatRange(0.0, 1.0), default=1.0, show_default=True)
+@click.option("--music-volume", type=click.FloatRange(0.0, 1.0), default=0.3, show_default=True)
+@click.option("--voiceover-volume", type=click.FloatRange(0.0, 1.0), default=1.0, show_default=True)
+@click.option(
+    "--duck/--no-duck",
+    default=True,
+    show_default=True,
+    help="Duck music and clip audio under voiceover.",
+)
+@click.option(
+    "--out-file",
+    required=True,
+    type=click.Path(dir_okay=False, path_type=Path),
+    help=(
+        "Output MP4 path. Existing outputs are refused, except an empty leftover older than "
+        "60 s from an interrupted run, which is cleared."
+    ),
+)
+@click.option("--profile", default=None, help="Profile for catalog media ID resolution.")
+@output_format_option(allow_id=False, has_out_file=True)
+def assemble(
+    clips: tuple[str, ...],
+    music: str | None,
+    voiceover: str | None,
+    clip_volume: float,
+    music_volume: float,
+    voiceover_volume: float,
+    duck: bool,
+    out_file: Path,
+    profile: str | None,
+    as_json: bool,
+    output_format: str = "table",
+) -> None:
+    """Assemble local CLIPS into one MP4 with optional music and voiceover ducking."""
+
+    async def _run() -> None:
+        output_path = out_file.expanduser()
+        paths = [resolve_assembly_input(value, profile=profile) for value in clips]
+        result = assemble_videos(
+            paths,
+            output_path,
+            music=Path(music).expanduser() if music else None,
+            voiceover=Path(voiceover).expanduser() if voiceover else None,
+            clip_volume=clip_volume,
+            music_volume=music_volume,
+            voiceover_volume=voiceover_volume,
+            duck=duck,
+        )
+        payload = assembly_result_payload(result)
+        if as_json or output_format == OutputFormat.JSON.value:
+            json_output.emit(payload)
+        else:
+            console.print(
+                f"Assembled {result.clips_count} clips into {result.output_file} "
+                f"({result.duration_seconds:.2f}s)."
+            )
+
+    run_with_handlers(
+        _run,
+        cli_command="video assemble",
+        as_json=as_json or output_format == OutputFormat.JSON.value,
+        output_format=output_format,
+    )
+
+
+@spends_credits(True)
 @video.command(
     "t2v",
     short_help="Generate a video from a text prompt.",
@@ -1198,7 +1243,8 @@ def video() -> None:
         "--reference-entity. See docs/REFERENCE_STRATEGIES.md."
     ),
 )
-@click.argument("prompt")
+@browser_visibility_option()
+@click.argument("prompt", callback=refuse_image_prompts)
 @click.option(
     "--aspect",
     default="9:16",
@@ -1258,6 +1304,7 @@ def t2v(
     resolution: str | None,
     count: int,
     ui_mode: str | None,
+    max_credits: int | None,
     profile: str | None,
     tool_specs: tuple[str, ...],
     project_id: str | None,
@@ -1267,6 +1314,7 @@ def t2v(
     out_dir: Path | None,
     output_file: Path | None,
     as_json: bool,
+    output_format: str = "table",
 ) -> None:
     """Generate a video from PROMPT."""
     _reject_agentic_ui_mode(ui_mode)
@@ -1274,6 +1322,7 @@ def t2v(
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
     provider_dir = _make_provider_dir(profile_name)
+    is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
         lambda: _run_t2v(
             profile_name=profile_name,
@@ -1287,6 +1336,7 @@ def t2v(
             resolution=resolution,
             count=count,
             as_json=as_json,
+            output_format=output_format,
             reference_entities=tuple(reference_entities),
             reference_entity_names=tuple(reference_entity_names),
             original_prompt=None,
@@ -1295,9 +1345,11 @@ def t2v(
             project_name=project_name,
             tool_specs=tool_specs,
             ui_mode=UiMode(ui_mode) if ui_mode else None,
+            max_credits=max_credits,
         ),
         cli_command="video t2v",
-        as_json=as_json,
+        as_json=is_json,
+        output_format=output_format,
     )
 
 
@@ -1306,24 +1358,21 @@ def _resolve_i2v_args(
     prompt: str | None,
     initial_frame: str | None,
 ) -> tuple[str, str]:
-    """Resolve the (frame, prompt) pair from i2v's positional/flag arguments.
-
-    Click fills positional arguments left-to-right (greedy). When --initial-frame
-    is used without a positional IMAGE, the sole remaining positional (the PROMPT
-    text) lands in the ``image`` slot and ``prompt`` is None. This helper detects
-    the swap and returns ``(resolved_frame, resolved_prompt)``; the frame value is
-    validated (existing file OR media UUID, #287) by :func:`_classify_frame`.
-    """
+    """Resolve i2v's (frame, prompt); with --initial-frame alone, ``image`` is the PROMPT."""
     if initial_frame is not None and prompt is None and image is not None:
-        return initial_frame, image
+        return initial_frame, prompt_not_image(image)
 
     if prompt is not None:
-        resolved_image = initial_frame or image
+        if initial_frame and image and not same_frame(image, initial_frame):
+            click.echo(
+                f"Warning: ignoring {image}; using --initial-frame {initial_frame}.", err=True
+            )
+        resolved_image = initial_frame if initial_frame is not None else image
         if resolved_image is None:
             raise click.UsageError(
                 "Provide an initial frame via --initial-frame or as the first positional argument."
             )
-        return resolved_image, prompt
+        return resolved_image, prompt_not_image(prompt)
 
     raise click.UsageError(
         "Missing arguments. Provide PROMPT and an initial frame"
@@ -1345,12 +1394,17 @@ def _classify_frame(value: str | None, param_hint: str) -> tuple[str | None, str
         return None, value
     try:
         resolved = Path(value).resolve(strict=True)
-    except FileNotFoundError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:  # also bad syntax, NUL, symlink loop
         msg = f"{param_hint} path {value!r} does not exist."
         raise click.UsageError(msg) from exc
+    if not resolved.is_file():
+        # "" and "." resolve to the current folder, which strict=True accepts.
+        msg = f"{param_hint} path {value!r} is not a file."
+        raise click.UsageError(msg)
     return str(resolved), None
 
 
+@spends_credits(True)
 @video.command(
     "i2v",
     short_help="Generate a video from an initial image + motion prompt.",
@@ -1365,6 +1419,7 @@ def _classify_frame(value: str | None, param_hint: str) -> tuple[str | None, str
         "Positional ordering: when --initial-frame is passed, only PROMPT is required."
     ),
 )
+@browser_visibility_option()
 @click.argument("image", required=False, default=None)
 @click.argument("prompt", required=False, default=None)
 @click.option(
@@ -1454,6 +1509,7 @@ def i2v(  # NOSONAR
     resolution: str | None,
     count: int,
     ui_mode: str | None,
+    max_credits: int | None,
     profile: str | None,
     tool_specs: tuple[str, ...],
     project_id: str | None,
@@ -1461,6 +1517,7 @@ def i2v(  # NOSONAR
     out_dir: Path | None,
     output_file: Path | None,
     as_json: bool,
+    output_format: str = "table",
 ) -> None:
     """Generate a video from an initial frame + motion PROMPT."""
     _reject_agentic_ui_mode(ui_mode)
@@ -1489,14 +1546,27 @@ def i2v(  # NOSONAR
     start_path, start_ref_id = _classify_frame(resolved_image, "'IMAGE' / '--initial-frame'")
     end_path, end_ref_id = _classify_frame(end_frame, end_hint)
 
+    is_json = as_json or output_format == OutputFormat.JSON.value
+
+    frame_ids = tuple(filter(None, (start_ref_id, end_ref_id)))
+    run_with_handlers(
+        lambda: asyncio.to_thread(refuse_provider_media, frame_ids, route="video.i2v"),
+        cli_command="video i2v",
+        as_json=is_json,
+        output_format=output_format,
+    )
+
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
-    display_names, local_files = _media_picker_metadata([start_ref_id, end_ref_id], profile_name)
+    display_names, local_files, project_ids = _media_picker_metadata(
+        [start_ref_id, end_ref_id], profile_name
+    )
     start_local = local_files.get(start_ref_id or "")
     end_local = local_files.get(end_ref_id or "")
     provider_dir = _make_provider_dir(profile_name)
+    quiet_output = is_json or output_format == OutputFormat.ID.value
     prompt_to_send, original_prompt, applied_tool = apply_tool_option(
-        resolved_prompt, tool_specs, category="video", quiet=as_json
+        resolved_prompt, tool_specs, category="video", quiet=quiet_output
     )
     i2v_params = _I2VParams(
         image=start_path,
@@ -1517,7 +1587,14 @@ def i2v(  # NOSONAR
         end_frame_ref_local_path=end_local[0] if end_local else None,
         image_ref_local_sha256=start_local[1] if start_local else "",
         end_frame_ref_local_sha256=end_local[1] if end_local else "",
+        image_ref_in_project=bool(
+            start_ref_id and recorded_in_project(project_ids.get(start_ref_id), project_id)
+        ),
+        end_frame_ref_in_project=bool(
+            end_ref_id and recorded_in_project(project_ids.get(end_ref_id), project_id)
+        ),
         ui_mode=UiMode(ui_mode) if ui_mode else None,
+        max_credits=max_credits,
     )
     run_with_handlers(
         lambda: _run_i2v(
@@ -1528,13 +1605,16 @@ def i2v(  # NOSONAR
             out_dir=out_dir,
             output_file=output_file,
             as_json=as_json,
+            output_format=output_format,
             project_id=project_id,
         ),
         cli_command="video i2v",
-        as_json=as_json,
+        as_json=is_json,
+        output_format=output_format,
     )
 
 
+@spends_credits(True)
 @video.command(
     "r2v",
     short_help="Generate a video from reference images + prompt (ingredients).",
@@ -1545,21 +1625,23 @@ def i2v(  # NOSONAR
         "does not support R2V at all.\n\n"
         "\b\n"
         "Examples:\n"
-        '  gflow video r2v "knight walks forward" --ref armor.png --model omni-flash\n'
-        '  gflow video r2v "they meet" --ref a.png --ref b.png --model veo-fast\n\n'
-        "Tag a saved character by name inline with @Name (--ref stays for one-off "
-        "ingredient images). See docs/REFERENCE_STRATEGIES.md."
+        '  gflow video r2v "knight walks forward" --ref armor.png --model omni-1.2\n'
+        '  gflow video r2v "they meet" --ref a.png --ref b.png --model veo-lite\n\n'
+        "Needs --ref or --reference-entity (a saved character is a reference on its own); "
+        "tag one by name inline with @Name. A video clip is not a --ref: run "
+        '`gflow video edit <clip> "<prompt>" --ref <image>` (#1540). See '
+        "docs/REFERENCE_STRATEGIES.md."
     ),
 )
-@click.argument("prompt")
+@browser_visibility_option()
+@click.argument("prompt", callback=refuse_image_prompts)
 @click.option(
     "--ref",
     "refs",
     multiple=True,
-    required=True,
     type=click.Path(exists=True, dir_okay=False, path_type=str),
     help=(
-        "Reference image (repeat per ref). Per-model cap enforced by --model: "
+        "Reference image (repeat per ref). Per-model cap on images + characters: "
         "omni-flash/omni-1.2-flash=7, veo-lite/veo-fast/veo-lite-lp=3, veo-quality rejects R2V."
     ),
 )
@@ -1606,19 +1688,12 @@ def i2v(  # NOSONAR
     help="How many videos to generate (1-4).",
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
-@tool_option
+@tool_option("video")
 @_project_option
 @_project_name_option
 @_reference_entity_option
 @_reference_entity_name_option
-@click.option(
-    "-o",
-    "--output",
-    "output_file",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=None,
-    help="Explicit output file path for the generated asset.",
-)
+@out_file_option(help="Explicit output file path for the generated asset.")
 @click.option(
     "--out-dir",
     "out_dir",
@@ -1626,12 +1701,9 @@ def i2v(  # NOSONAR
     type=click.Path(file_okay=False, path_type=Path),
     help="Directory to save the generated mp4. Defaults to tmp/.",
 )
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Emit a machine-readable JSON result instead of Rich output.",
-)
+@_max_credits_option
+@no_max_credits_option
+@output_format_option(has_out_file=True)
 def r2v(
     prompt: str,
     refs: tuple[str, ...],
@@ -1646,36 +1718,37 @@ def r2v(
     project_name: str | None,
     reference_entities: tuple[str, ...],
     reference_entity_names: tuple[str, ...],
+    max_credits: int | None,
     output_file: Path | None,
     out_dir: Path | None,
     as_json: bool,
+    output_format: str = "table",
 ) -> None:
-    """Generate a video from reference images (--ref) + PROMPT."""
-    # Reject over-cap ref counts (and the unsupported model+R2V combo) at the
-    # CLI boundary with a clear message (exit 2) rather than letting the domain
-    # ValueError surface as a generic error. GenerateVideoRequest.__post_init__
-    # enforces the same caps as an invariant. Mirrors the i2i pattern.
-    # r2v carries --duration too, so it needs the same CLI-edge guard t2v/i2v
-    # get; without it the DTO's ValueError surfaces as "Unexpected error." exit 1
-    # and the explanation is lost (refs #451/#288).
+    """Generate a video from reference images (--ref) and/or characters + PROMPT."""
+    if not refs and not reference_entities:  # the MCP twin's rule (#1213)
+        msg = "r2v needs at least one --ref IMAGE or --reference-entity ID."
+        raise click.UsageError(msg)
+    if any(is_video_file(r) for r in refs):  # a clip plus images is `video edit` (#1540)
+        msg = 'a video clip is not a --ref; run gflow video edit <clip> "<prompt>" --ref <image>'
+        raise click.UsageError(msg)
+    # Refuse over-cap refs, R2V-less models and bad durations here (exit 2); the DTO's
+    # ValueError would surface as "Unexpected error." exit 1 (refs #451/#288).
     _reject_duration_without_control(model, duration)
     if model is not None:
         model_enum = VideoModel.from_cli(model)
-        assert model_enum is not None  # narrows for type-checkers; from_cli only
-        # returns None for input None — we just guarded against that.
+        assert model_enum is not None  # from_cli returns None only for None
         cap = reference_cap_for(model_enum)
         if cap == 0:
             msg = f"{model} does not support R2V (reference-to-video)."
             raise click.UsageError(msg)
-        if len(refs) > cap:
-            msg = f"{model} allows at most {cap} reference image(s); got {len(refs)}."
-            raise click.UsageError(
-                msg,
-            )
+        if (total := len(refs) + len(reference_entities)) > cap:  # the DTO counts both
+            msg = f"{model} allows at most {cap} references (images + characters); got {total}."
+            raise click.UsageError(msg)
 
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
     provider_dir = _make_provider_dir(profile_name)
+    is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
         lambda: _run_r2v(
             profile_name=profile_name,
@@ -1690,6 +1763,7 @@ def r2v(
             out_dir=out_dir,
             output_file=output_file,
             as_json=as_json,
+            output_format=output_format,
             reference_entities=tuple(reference_entities),
             reference_entity_names=tuple(reference_entity_names),
             original_prompt=None,
@@ -1697,12 +1771,15 @@ def r2v(
             project_id=project_id,
             project_name=project_name,
             tool_specs=tool_specs,
+            max_credits=max_credits,
         ),
         cli_command="video r2v",
-        as_json=as_json,
+        as_json=is_json,
+        output_format=output_format,
     )
 
 
+@spends_credits(True)
 @video.command(
     "chain",
     short_help="Render a manifest of links into one continuous I2V chain.",
@@ -1727,10 +1804,11 @@ def r2v(
         "\b\n"
         "Examples:\n"
         "  gflow video chain story.jsonl --dry-run\n"
-        "  gflow video chain story.jsonl --model veo-fast --yes\n"
+        "  gflow video chain story.jsonl --model veo-lite --yes\n"
         "  gflow video chain story.jsonl --resume-from <chain-id>\n"
     ),
 )
+@browser_visibility_option()
 @click.argument("manifest")
 @click.option(
     "--model",
@@ -1749,6 +1827,8 @@ def r2v(
     type=click.IntRange(1, None),
     help="Cap the number of links; error (exit 11) if the manifest has more.",
 )
+@_max_credits_option
+@no_max_credits_option
 @click.option(
     "--yes",
     "-y",
@@ -1791,32 +1871,23 @@ def r2v(
     help="Uniform aspect ratio for every link (continuity requirement).",
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
-@tool_option
-@click.option(
-    "-o",
-    "--output",
-    "output_file",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=None,
-    help="Explicit output file path for the generated chain clips.",
+@tool_option("video")
+@out_file_option(
+    help="Write link i's clip to FILE's stem plus _i (clip.mp4 -> clip_1.mp4, clip_2.mp4)."
 )
 @click.option(
     "--out-dir",
     "out_dir",
     default=None,
     type=click.Path(file_okay=False, path_type=Path),
-    help="Directory to save the link mp4s + seed frames. Defaults to the output dir.",
+    help="Directory for the seed frames, and the link mp4s unless --out-file is given.",
 )
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Emit a machine-readable JSON result instead of Rich output.",
-)
+@output_format_option(has_out_file=True)
 def chain(
     manifest: str,
     model: str | None,
     max_links: int | None,
+    max_credits: int | None,
     yes: bool,
     dry_run: bool,
     resume_from: str | None,
@@ -1828,10 +1899,17 @@ def chain(
     output_file: Path | None,
     out_dir: Path | None,
     as_json: bool,
+    output_format: str = "table",
 ) -> None:
     """Render the chain MANIFEST (one continuous last-frame I2V sequence)."""
+    # Before the cost prompt and the browser: the clips' folder must be creatable.
+    blocker = next((p for p in output_file.parents if p.exists()), None) if output_file else None
+    if blocker is not None and not blocker.is_dir():
+        msg = f"{blocker} is a file, so {output_file} cannot be written under it."
+        raise click.BadParameter(msg, param_hint="'--out-file'")
     profile_name = _resolve_profile(profile)
     provider_dir = _make_provider_dir(profile_name)
+    is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
         lambda: _run_chain(
             profile_name=profile_name,
@@ -1842,16 +1920,19 @@ def chain(
             out_dir=out_dir,
             output_file=output_file,
             max_links=max_links,
+            max_credits=max_credits,
             resume_from=resume_from,
             jitter=jitter,
             seed_offset=seed_offset,
             yes=yes,
             dry_run=dry_run,
             as_json=as_json,
+            output_format=output_format,
             tool_specs=tool_specs,
         ),
         cli_command="video chain",
-        as_json=as_json,
+        as_json=is_json,
+        output_format=output_format,
     )
 
 
@@ -1870,38 +1951,31 @@ _LABS_EXTEND_DEFAULT_ASPECT = "9:16"
 _EXTEND_COMMAND = "video extend"
 
 
-def _print_extend_plan(
-    *, media_id: str, prompt: str, aspect: str, segments: int, migrated: bool = False
+def _maybe_print_extend_plan(  # noqa: PLR0913
+    *,
+    is_json: bool,
+    output_format: str,
+    media_id: str,
+    prompt: str,
+    aspect: str | None,
+    segments: int,
+    migrated: bool,
+    duration: int | None = None,
+    ref_count: int = 0,
+    max_credits: int | None,
 ) -> None:
-    """Show what will be submitted BEFORE a client exists.
-
-    Deliberately printed without opening a browser: `--dry-run` must be instant
-    and must not be able to spend. The exact credit cost is tier-dependent and
-    comes from the (free) capability listing once the run starts; the balance
-    check that uses it aborts before the first submit.
-    """
-    # Report CONTENT seconds, not billed seconds. This is the last screen before
-    # the confirm prompt, so quoting Flow's advertised 8s here would contradict
-    # --help, USAGE and KNOWN_ISSUES on the one line a user cannot skip.
-    footage = segments * _EXTEND_CONTENT_SECONDS
-    billed = segments * _EXTEND_SEGMENT_SECONDS
-    console.print("[bold]Extend plan[/bold]")
-    console.print(f"  source clip : {media_id}")
-    console.print(f"  prompt      : {prompt}")
-    console.print(f"  aspect      : {aspect}")
-    console.print(
-        f"  segments    : {segments} x ~{_EXTEND_CONTENT_SECONDS}s = ~{footage}s of new "
-        f"footage (Flow bills {billed}s)"
-    )
-    if migrated:
-        # flow.google.com publishes no extend price gflow can read before submitting.
-        console.print(
-            "  cost        : spends credits — flow.google.com does not report the price "
-            "before submitting; compare `gflow credits user` before and after"
-        )
-        console.print("  leaves      : a new scene in the project (Flow creates it on submit)")
+    if is_json or output_format == OutputFormat.ID.value:
         return
-    console.print("  cost        : spends credits — exact amount is shown before submitting")
+    _print_extend_plan(
+        media_id=media_id,
+        prompt=prompt,
+        aspect=aspect or ("the source clip's" if migrated else _LABS_EXTEND_DEFAULT_ASPECT),
+        segments=segments,
+        migrated=migrated,
+        duration=duration,
+        ref_count=ref_count,
+        max_credits=max_credits,
+    )
 
 
 async def _run_extend(  # noqa: PLR0913
@@ -1918,12 +1992,18 @@ async def _run_extend(  # noqa: PLR0913
     scene_id: str | None,
     seed: int | None,
     as_json: bool,
+    output_format: str = "table",
     migrated: bool = False,
+    max_credits: int | None = None,
+    source_video: Path | None = None,
+    duration: int | None = None,
+    refs: tuple[Path, ...] = (),
+    project_name: str | None = None,
 ) -> None:
-    """Submit N chained extends, then optionally render them to one file."""
-    if not project_id:
-        msg = "--project is required: extend must know which project owns MEDIA_ID"
-        raise ConfigurationError(msg)
+    """Submit N chained extends (labs) or one migrated extend (flow.google.com)."""
+    if media_id:
+        refuse_provider_media([media_id], route="video.extend")
+    max_credits = resolve_max_credits(max_credits, get_settings().max_credits)
 
     # `chain` defaults jitter to 0.0, which ships unpaced runs and contradicts
     # ACCOUNT_SAFETY's "submissions are paced". Reuse image_batch's resolver so
@@ -1947,14 +2027,23 @@ async def _run_extend(  # noqa: PLR0913
                 profile_name=profile_name,
                 profile_dir=profile_dir,
                 media_id=media_id,
+                source_video=source_video,
                 prompt=prompts[0],
                 aspect=aspect,
+                duration=duration,
+                refs=refs,
                 output_file=output_file,
                 project_id=project_id,
+                project_name=project_name,
                 as_json=as_json,
+                output_format=output_format,
                 recorder=recorder,
+                max_credits=max_credits,
             )
             return
+        if not project_id:  # resolved by `extend`; a direct caller must pass one
+            msg = "--project is required: extend must know which project owns the source clip"
+            raise ConfigurationError(msg)
         await _extend_session(
             profile_name=profile_name,
             profile_dir=profile_dir,
@@ -1968,7 +2057,9 @@ async def _run_extend(  # noqa: PLR0913
             scene_id=scene_id,
             seed=seed,
             as_json=as_json,
+            output_format=output_format,
             recorder=recorder,
+            max_credits=max_credits,
         )
     finally:
         # Leaks on every exit path otherwise, and on Windows a stray handle
@@ -1985,157 +2076,80 @@ async def _extend_migrated_session(  # noqa: PLR0913
     prompt: str,
     aspect: str | None,
     output_file: Path | None,
-    project_id: str,
+    project_id: str | None,
     as_json: bool,
+    output_format: str = "table",
     recorder: OperationRecorder | None,
+    max_credits: int | None = None,
+    source_video: Path | None = None,
+    duration: int | None = None,
+    refs: tuple[Path, ...] = (),
+    project_name: str | None = None,
 ) -> None:
     """One segment on flow.google.com: Flow's own extend UI, downloaded to a file.
 
-    No price, scene read-back or resume exists on this arm yet (exit 36 refuses the
-    forms that would need them before this runs).
+    Inputs are validated before any project is created, so a refused file leaves none.
     """
-    from datetime import date
-
-    out_path = output_file or (
-        get_settings().output_dir / "videos" / date.today().isoformat() / f"{media_id}_extend.mp4"
+    await migrated_extend.validate_extend_inputs(
+        media_id=None if source_video is not None else media_id,
+        source_video=source_video,
+        duration=duration,
+        reference_images=refs,
+        max_credits=max_credits,
     )
-    async with FlowApiClient(profile_dir=profile_dir) as client:
-        outcome, target = await client.extend_video_migrated(
-            media_id=media_id,
-            project_id=project_id,
-            prompt=prompt,
-            aspect=aspect,
-            out_path=out_path,
-            on_started=_migrated_extend_on_started(
+    path_key = source_video.stem if source_video is not None else media_id
+    out_path = output_file or extend_output_path(get_settings().output_dir, media_id=path_key)
+    quiet_output = as_json or output_format in (OutputFormat.JSON.value, OutputFormat.ID.value)
+    visibility = ui_surface_visibility(get_settings(), "video extend")
+    async with FlowApiClient(profile_dir=profile_dir, visibility=visibility) as client:
+        resolved_project, title_warnings = await ensure_project(
+            client, project_id, project_name or slugify_project_name(prompt)
+        )
+        with reported_on_failure(title_warnings):  # #1804, catalog write included
+            outcome, target = await client.extend_video_migrated(
+                media_id=None if source_video is not None else media_id,
+                source_video=source_video,
+                project_id=resolved_project,
+                prompt=prompt,
+                aspect=aspect,
+                duration=duration,
+                reference_images=refs,
+                max_credits=max_credits,
+                out_path=out_path,
+                on_started=make_migrated_extend_on_started(
+                    profile_name=profile_name,
+                    profile_dir=profile_dir,
+                    project_id=resolved_project,
+                    source_media_id=None if source_video is not None else media_id,
+                    aspect=aspect,
+                    as_json=quiet_output,
+                    recorder=recorder,
+                    console=console,
+                ),
+            )
+            effective_media = outcome.source_media_id or media_id
+            _record_migrated_extend(
+                recorder,
+                target,
                 profile_name=profile_name,
                 profile_dir=profile_dir,
-                project_id=project_id,
-                aspect=aspect,
-                as_json=as_json,
-                recorder=recorder,
-            ),
-        )
+                media_id=effective_media,
+                project_id=resolved_project,
+                outcome=outcome,
+                visibility=visibility.value,
+            )
     _report_migrated_extend(
         outcome,
         target,
         profile_name=profile_name,
-        media_id=media_id,
-        project_id=project_id,
+        media_id=effective_media,
+        project_id=resolved_project,
         aspect=aspect,
         as_json=as_json,
+        output_format=output_format,
+        visibility=visibility.value,
+        warnings=title_warnings,
     )
-
-
-def _migrated_extend_on_started(  # noqa: PLR0913
-    *,
-    profile_name: str,
-    profile_dir: Path,
-    project_id: str,
-    aspect: str | None,
-    as_json: bool,
-    recorder: OperationRecorder | None,
-) -> Callable[[ExtendStarted, str | None], None]:
-    """The migrated arm's submit hook: announce it and record it at acceptance."""
-
-    def _on_started(started: ExtendStarted, page_aspect: str | None) -> None:
-        if not as_json:
-            console.print(f"  submitted   : {started.media_id} ({started.model_key})")
-        if recorder is not None:  # at SUBMIT: Flow bills on acceptance
-            try:
-                recorder.record_started_extend(
-                    profile_name=profile_name,
-                    profile_dir=profile_dir,
-                    project_id=project_id,
-                    aspect=page_aspect or aspect or "unknown",
-                    started=started,
-                )
-            except DataStoreError as exc:
-                logger.warning("extend_record_failed", error_class=type(exc).__name__)
-
-    return _on_started
-
-
-def _migrated_extend_payload(
-    outcome: migrated_extend.ExtendOutcome,
-    rendered: str | None,
-    *,
-    profile_name: str,
-    project_id: str,
-    aspect: str | None,
-) -> dict[str, Any]:
-    """The ``--json`` result of one migrated extend (``rendered`` is the file, if any)."""
-    record = outcome.record
-    ok = rendered is not None
-    return {
-        "status": "ok" if ok else "fail",
-        "command": _EXTEND_COMMAND,
-        "media_id": record.media_id,
-        "generation_status": (
-            "MEDIA_GENERATION_STATUS_COMPLETED" if ok else "MEDIA_GENERATION_STATUS_FAILED"
-        ),
-        "succeeded": ok,
-        "local_path": rendered,
-        "output": rendered,
-        "failure_reasons": [],
-        "error_message": None if ok else f"Flow reported status {record.status}",
-        "scene_id": outcome.scene_id,
-        "project_id": project_id,
-        "model": outcome.model_key,
-        "segments_requested": 1,
-        "segments_completed": 1 if ok else 0,
-        "media_ids": [record.media_id],
-        "credits_spent": None,
-        "seconds_added": _EXTEND_CONTENT_SECONDS if ok else 0,
-        "seconds_billed": _EXTEND_SEGMENT_SECONDS,
-        "aborted": not ok,
-        "profile": profile_name,
-        "host": "flow.google.com",
-        # #1201: the extension was submitted; on failure its outcome needs settling.
-        **({} if ok else {"charged": "maybe", "next_action": "reconcile"}),
-        "request": {
-            "model": outcome.model_key,
-            "mode": "extend",
-            "aspect": outcome.aspect or aspect,
-            "duration": _EXTEND_CONTENT_SECONDS,
-            "count": 1,
-            "seed": None,
-        },
-    }
-
-
-def _report_migrated_extend(  # noqa: PLR0913
-    outcome: migrated_extend.ExtendOutcome,
-    target: Path | None,
-    *,
-    profile_name: str,
-    media_id: str,
-    project_id: str,
-    aspect: str | None,
-    as_json: bool,
-) -> None:
-    """Emit the migrated extend's result, then raise if Flow did not complete it."""
-    record = outcome.record
-    ok = target is not None
-    rendered = str(target) if target is not None else None
-    if as_json:
-        json_output.emit(
-            _migrated_extend_payload(
-                outcome, rendered, profile_name=profile_name, project_id=project_id, aspect=aspect
-            )
-        )
-    else:
-        state = "[bold green]Extended[/bold green]" if ok else "[red]Failed[/red]"
-        console.print(f"{state} — {record.media_id}, scene {outcome.scene_id or 'unknown'}")
-        if rendered:
-            console.print(f"  wrote: {rendered}")
-    if not ok:
-        err = FlowApiError(
-            f"extend of {media_id} ended with Flow status {record.status}; it may have been billed",
-            route="batchexecute:fZytfe",
-        )
-        if as_json:
-            raise SystemExit(json_output.exit_code_for(err))
-        raise err
 
 
 async def _extend_session(  # noqa: PLR0913
@@ -2152,7 +2166,9 @@ async def _extend_session(  # noqa: PLR0913
     scene_id: str | None,
     seed: int | None,
     as_json: bool,
+    output_format: str = "table",
     recorder: OperationRecorder | None,
+    max_credits: int | None = None,
 ) -> None:
     """The browser-bound half of `_run_extend`, split out so the caller can own
     the DataStore lifetime with a plain try/finally."""
@@ -2173,6 +2189,7 @@ async def _extend_session(  # noqa: PLR0913
         # so it could not do this; stopping here beats stopping at segment 6
         # holding a half-length video and a spent balance.
         total_cost = unit * segments
+        enforce_credit_cap(quoted=total_cost, max_credits=max_credits, route="video extend")
         # `balance` is the only unknown here — the resolver cannot return a model
         # without also returning its cost.
         if balance is not None and balance < total_cost:
@@ -2181,7 +2198,11 @@ async def _extend_session(  # noqa: PLR0913
                 f"balance is {balance}. Nothing was submitted."
             )
             raise ConfigurationError(msg)
-        if not as_json:
+        quiet_output = as_json or output_format in (
+            OutputFormat.JSON.value,
+            OutputFormat.ID.value,
+        )
+        if not quiet_output:
             have = "unknown" if balance is None else str(balance)
             console.print(
                 f"  model       : {model_key} ({total_cost} credits total, balance {have})"
@@ -2202,7 +2223,7 @@ async def _extend_session(  # noqa: PLR0913
                 tail = clips[-1]
                 if tail.media_id:
                     source_media = tail.media_id
-                if not as_json:
+                if not quiet_output:
                     console.print(
                         f"  resuming    : scene has {len(clips)} clip(s), "
                         f"continuing from {source_media}"
@@ -2243,7 +2264,7 @@ async def _extend_session(  # noqa: PLR0913
                 resume_id=target_scene,
                 segments_done=submitted_count,
             )
-            if not as_json:
+            if not quiet_output:
                 console.print(f"  submitted   : {started.media_id} ({started.model_key})")
             # Persist at SUBMIT: Flow bills on acceptance, so a row written only
             # after the ~2 min poll would leave an interrupted run's paid media
@@ -2272,6 +2293,7 @@ async def _extend_session(  # noqa: PLR0913
             aspect=aspect,
             seed=seed,
             jitter_range=jitter_range,
+            max_credits=max_credits,
             on_submitted=_on_submitted,
         )
         set_interrupt_context(
@@ -2296,7 +2318,7 @@ async def _extend_session(  # noqa: PLR0913
                 # raises on a missing media_id instead of silently dropping a paid
                 # segment. cli_scene.py uses it for the identical job.
                 inputs = list(scene_state.to_concat_inputs())
-                if not as_json:
+                if not quiet_output:
                     console.print(f"  rendering   : {len(inputs)} clips -> {output_file}")
                 await client.concatenate_scene(inputs, out_path=output_file)
             except (GFlowError, ValueError) as exc:
@@ -2315,125 +2337,60 @@ async def _extend_session(  # noqa: PLR0913
                 raise billed from exc
             rendered = str(output_file)
 
-        payload: dict[str, Any] = {
-            "scene_id": target_scene,
-            "project_id": project_id,
-            "model": model_key,
-            "segments_requested": segments,
-            "segments_completed": len(result.completed_media_ids),
-            "media_ids": result.completed_media_ids,
-            "credits_spent": result.credits_spent,
-            "seconds_added": len(result.completed_media_ids) * _EXTEND_CONTENT_SECONDS,
-            "seconds_billed": len(result.completed_media_ids) * _EXTEND_SEGMENT_SECONDS,
-            "output": rendered,
-            "aborted": result.aborted,
-            "profile": profile_name,
-        }
-        if as_json:
-            # Emit the video_result wire shape so downstream parsers (the reels
-            # provider client) read extend exactly like t2v/i2v: status +
-            # succeeded + media_id + local_path + request.mode. Extend-specific
-            # fields ride alongside.
-            last_media = result.completed_media_ids[-1] if result.completed_media_ids else None
-            # #1201: a failed run read by status alone would hide billed segments.
-            outcome: dict[str, str] = {}
-            if result.aborted or result.error is not None:
-                # Credits spent means a segment was accepted and billed, finished or not.
-                billed = bool(result.completed_media_ids) or result.credits_spent > 0
-                outcome = {"charged": "yes" if billed else "maybe", "next_action": "reconcile"}
-                operation_id = getattr(result.error, "operation_id", "")
-                if operation_id:
-                    outcome["operation_id"] = operation_id
-            payload.update(
-                {
-                    "status": "ok" if not result.aborted and result.error is None else "fail",
-                    "command": _EXTEND_COMMAND,
-                    "media_id": last_media,
-                    "generation_status": (
-                        "MEDIA_GENERATION_STATUS_COMPLETED"
-                        if not result.aborted and result.error is None
-                        else "MEDIA_GENERATION_STATUS_FAILED"
-                    ),
-                    "succeeded": not result.aborted and result.error is None,
-                    "local_path": rendered,
-                    **outcome,
-                    "failure_reasons": [],
-                    "error_message": str(result.error) if result.error is not None else None,
-                    "request": {
-                        "model": model_key,
-                        "mode": "extend",
-                        "aspect": aspect,
-                        "duration": segments * _EXTEND_CONTENT_SECONDS,
-                        "count": segments,
-                        "seed": seed,
-                    },
-                }
-            )
-            json_output.emit(payload)
-        else:
-            state = (
-                "[yellow]Partial[/yellow]"
-                if result.aborted
-                else "[bold green]Extended[/bold green]"
-            )
-            console.print(
-                f"{state} — {len(result.completed_media_ids)}/{segments} segment(s), "
-                f"{result.credits_spent} credits, scene {target_scene}"
-            )
-            if rendered:
-                console.print(f"  wrote: {rendered}")
-            elif result.completed_media_ids:
-                console.print(f"  render one file: {rerender}")
-
-        # A chain that abandoned paid work must not exit 0 and look complete.
-        if result.error is not None:
-            if as_json:
-                # The payload above is already on stdout. Re-raising would let
-                # run_with_handlers print a SECOND JSON document, and
-                # `json.loads(stdout)` would fail with "Extra data" — the same
-                # trap its own `except SystemExit` branch documents.
-                code = (
-                    json_output.exit_code_for(result.error)
-                    if isinstance(result.error, GFlowError)
-                    else 1
-                )
-                raise SystemExit(code)
-            raise result.error
+        _emit_extend_session_result(
+            result=result,
+            rendered=rendered,
+            profile_name=profile_name,
+            project_id=project_id,
+            model_key=model_key,
+            aspect=aspect,
+            segments=segments,
+            seed=seed,
+            target_scene=target_scene,
+            rerender=rerender,
+            output_format=output_format,
+            as_json=as_json,
+            console=console,
+        )
 
 
+@spends_credits(True)
 @video.command(
     "extend",
-    short_help="Continue an existing clip by another 8 seconds (costs credits).",
+    short_help="Continue an existing clip (costs credits).",
     help=(
-        "Continue an existing video by generating another 8-second segment that "
-        "carries its motion and audio forward.\n\n"
-        "MEDIA_ID is the clip to continue; PROMPT says what happens next.\n\n"
+        "Continue an existing video, carrying its motion and audio forward (by another "
+        "8-second segment on labs.google; for flow.google.com see below).\n\n"
+        "SOURCE is the clip to continue: a Flow media UUID, or (flow.google.com) a local "
+        "video file; PROMPT says what happens next.\n\n"
         "Unlike `video chain`, which restarts from an extracted still, extend is "
         "seeded server-side from the source clip, so the join is continuous. "
         "The result lands as a Scene; render it to one file with "
-        "`gflow scene create --output`.\n\n"
+        "`gflow scene create --out-file`.\n\n"
         "\b\n"
         "Examples:\n"
         '  gflow video extend <media-id> "the wave recedes" --project <project-id>\n'
-        '  gflow video extend <media-id> "drifts upward" --project <project-id> --aspect 16:9\n\n'
-        "--project is REQUIRED here: extend must know which project owns MEDIA_ID. "
-        "The shared --project help calls it optional because it is — for every "
-        "other generate command.\n\n"
+        '  gflow video extend clip.mp4 "drifts upward" --duration 5 --ref hero.png\n\n'
+        "Project: --project, else the project the local catalog records for a media UUID, "
+        "else GFLOW_CLI_PROJECT. A media UUID with none of these exits 11; a local file "
+        "with none gets a new project (named by --project-name), created only after the "
+        "inputs are validated.\n\n"
         "Each segment spends credits — the exact cost depends on your plan and is "
         "shown for confirmation before anything is submitted (labs.google).\n\n"
         "Note: a segment carries ~7s of content though Flow bills 8s, so a "
         "multi-segment render holds a frozen, silent second at each internal "
         "seam. See KNOWN_ISSUES.\n\n"
         "On flow.google.com gflow drives Flow's own extend UI: one segment per call "
-        "(one PROMPT; --segments > 1, --scene/--resume-from and --seed exit 36), in "
-        "the source clip's aspect; the new extension clip alone (not the joined "
-        "scene) is downloaded to --output or the output directory. "
-        "Each run leaves a new scene in the project, and the price is not shown "
-        "before submitting there."
+        "(one PROMPT; --segments > 1, --scene/--resume-from and --seed exit 36), accepting "
+        "either a Flow media UUID or a local video file (.mp4/.mov/.m4v/.3gp/.avi), "
+        "optional --duration 3..10, up to 3 --ref reference images, and --max-credits "
+        "pre-submit quote enforcement. With the Omni key (macaron_cookie_extend_<N>s) "
+        "Flow grows the source clip in place under its own media id."
     ),
 )
-@click.argument("media_id")
-@click.argument("prompts", nargs=-1, required=True)
+@browser_visibility_option()
+@click.argument("source")
+@click.argument("prompts", nargs=-1, required=True, callback=refuse_image_prompts)
 @click.option(
     "--aspect",
     default=None,
@@ -2445,6 +2402,23 @@ async def _extend_session(  # noqa: PLR0913
         "exists. labs.google defaults to 9:16; flow.google.com keeps the source clip's "
         "aspect and refuses (exit 36) a different one before anything is billed."
     ),
+)
+@click.option(
+    "--duration",
+    default=None,
+    type=click.IntRange(video_extend.EXTEND_MIN_DURATION, video_extend.EXTEND_MAX_DURATION),
+    help=(
+        "Extension length in seconds (3-10 on flow.google.com; Omni models). "
+        "Omit to keep the length Flow's extend settings already hold; the JSON result "
+        "reports the length that was sent."
+    ),
+)
+@click.option(
+    "--ref",
+    "refs",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Local reference image to guide the extension (repeatable, up to 3 on flow.google.com).",
 )
 @click.option(
     "--segments",
@@ -2466,19 +2440,15 @@ async def _extend_session(  # noqa: PLR0913
         "GFLOW_CLI_JITTER_RANGE setting; 0 disables pacing (not advised)."
     ),
 )
-@click.option(
-    "-o",
-    "--output",
-    "output_file",
-    default=None,
-    type=click.Path(dir_okay=False, path_type=Path),
+@out_file_option(
     help=(
         "labs.google: render the whole scene (source clip + extensions) to ONE mp4 "
-        "here (server-side concat, credit-free). flow.google.com: save only the new "
-        "extension clip here — scene concat is not ported there yet."
+        "here (server-side concat, credit-free). flow.google.com: save the clip Flow returns "
+        "here; with the Omni key, the source grown in place."
     ),
 )
 @_project_option
+@_project_name_option
 @click.option("--scene", "scene_id", default=None, help="Existing scene to extend within.")
 @click.option(
     "--resume-from",
@@ -2493,193 +2463,111 @@ async def _extend_session(  # noqa: PLR0913
 @click.option("--yes", is_flag=True, help="Skip the cost confirmation.")
 @click.option("--dry-run", is_flag=True, help="Show the plan and cost, submit nothing.")
 @click.option("--profile", default=None, help="Auth profile to use.")
-@click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
+@_max_credits_option
+@no_max_credits_option
+@output_format_option(has_out_file=True)
 def extend(  # noqa: PLR0913
-    media_id: str,
+    source: str,
     prompts: tuple[str, ...],
     aspect: str | None,
+    duration: int | None,
+    refs: tuple[Path, ...],
     segments: int | None,
     jitter: str | None,
     output_file: Path | None,
     project_id: str | None,
+    project_name: str | None,
     scene_id: str | None,
     resume_from: str | None,
     seed: int | None,
     yes: bool,
     dry_run: bool,
     profile: str | None,
+    max_credits: int | None,
     as_json: bool,
+    output_format: str = "table",
 ) -> None:
-    """Continue MEDIA_ID, one PROMPT per 8-second segment."""
-    # --resume-from and --scene are the same knob wearing two names; resume is
-    # the one the interrupt banner advertises, so it wins.
+    """Continue SOURCE (Flow media UUID or local video file), one PROMPT per segment."""
     scene_id = resume_from or scene_id
-    if scene_id is not None and not is_media_uuid(scene_id):
-        msg = f"scene id must be a UUID, got {scene_id!r}"
-        raise click.BadParameter(msg)
-    if not is_media_uuid(media_id):
-        msg = f"MEDIA_ID must be a media UUID, got {media_id!r}"
-        raise click.BadParameter(msg)
+    source_video = resolve_extend_source(source, scene_id)
+    media_id = "" if source_video is not None else source
+    validated_refs = validate_extend_refs(refs)
     count = segments if segments is not None else len(prompts)
-    # Which host drives this run is decided here, from settings and the request alone,
-    # so an unported form is refused before the plan, the prompt or any browser.
     refusal = migrated_extend.unported_refusal(segments=count, scene_id=scene_id, seed=seed)
     migrated = (
         migrated_route(None, get_settings().flow_host, prefer_migrated=refusal is None)
         == "migrated"
     )
+    is_json = as_json or output_format == OutputFormat.JSON.value
+    effective_max_credits = resolve_max_credits(max_credits, get_settings().max_credits)
     if migrated and refusal is not None:
-
-        async def _refuse() -> None:
-            raise refusal
-
-        run_with_handlers(_refuse, cli_command=_EXTEND_COMMAND, as_json=as_json)
+        refuse_unported_extend(refusal, is_json=is_json, output_format=output_format)
         return
-    # The cost gate runs before a client exists, so --dry-run cannot spend and
-    # cannot even open a browser. Machine-readable output must not carry the
-    # human plan preamble — it would corrupt the JSON document on stdout.
-    if not as_json:
-        _print_extend_plan(
-            media_id=media_id,
-            prompt=prompts[0],
-            aspect=aspect or ("the source clip's" if migrated else _LABS_EXTEND_DEFAULT_ASPECT),
-            segments=count,
-            migrated=migrated,
+    if not migrated:
+        labs_refusal = labs_unported_extend_refusal(
+            source_video=source_video, duration=duration, refs=validated_refs
         )
+        if labs_refusal is not None:
+            refuse_unported_extend(labs_refusal, is_json=is_json, output_format=output_format)
+            return
+    _maybe_print_extend_plan(
+        is_json=is_json,
+        output_format=output_format,
+        media_id=source,
+        prompt=prompts[0],
+        aspect=aspect,
+        segments=count,
+        migrated=migrated,
+        duration=duration,
+        ref_count=len(validated_refs),
+        max_credits=effective_max_credits,
+    )
     if dry_run:
+        return
+
+    profile_name = _resolve_profile(profile)
+    try:  # before the prompt: a refused --project-name must not ask to submit first (#1808)
+        project_id = resolve_extend_project(
+            project_id=project_id,
+            project_name=project_name,
+            profile_name=profile_name,
+            media_id=media_id or None,
+        )
+    except ConfigurationError as exc:
+        refuse_unported_extend(exc, is_json=is_json, output_format=output_format)
         return
     if not yes:
         click.confirm(f"Submit {count} extend segment(s)?", abort=True)
-
-    profile_name = _resolve_profile(profile)
     provider_dir = _make_provider_dir(profile_name)
     run_with_handlers(
         lambda: _run_extend(
             profile_name=profile_name,
             profile_dir=provider_dir,
             media_id=media_id,
+            source_video=source_video,
             prompts=tuple(prompts),
             segments=count,
             aspect=aspect,
+            duration=duration,
+            refs=validated_refs,
             jitter=jitter,
             output_file=output_file,
             project_id=project_id,
+            project_name=project_name,
             scene_id=scene_id,
             seed=seed,
             as_json=as_json,
+            output_format=output_format,
             migrated=migrated,
+            max_credits=effective_max_credits,
         ),
         cli_command=_EXTEND_COMMAND,
-        as_json=as_json,
+        as_json=is_json,
+        output_format=output_format,
     )
 
 
-@video.command(
-    "upscale",
-    short_help="Upscale a Flow-generated video to 1080p (or export as 270p GIF).",
-    help=(
-        "Upscale a Flow-generated video to 1080p Full HD, download the original 720p, "
-        "or export as a 270p animated GIF and save it locally.\n\n"
-        "MEDIA_ID is the UUID of a platform video — find one with `gflow data list videos`.\n\n"
-        "\b\n"
-        "Examples:\n"
-        "  gflow video upscale <mediaId> --scale 1080p\n"
-        "  gflow video upscale <mediaId> --scale 720p\n"
-        "  gflow video upscale <mediaId> --scale 270p\n"
-        "  gflow video upscale <mediaId> --scale 1080p --out ~/Downloads\n"
-    ),
-)
-@click.argument("media_id")
-@click.option(
-    "--scale",
-    type=click.Choice(["1080p", "720p", "270p"], case_sensitive=False),
-    default="1080p",
-    show_default=True,
-    help=(
-        "Target quality: 1080p (enhanced Full HD), 720p (original download), "
-        "or 270p (animated GIF export)."
-    ),
-)
-@click.option(
-    "-o",
-    "--out",
-    "out_dir",
-    type=click.Path(path_type=Path, file_okay=False, dir_okay=True),
-    default=None,
-    help="Output directory (defaults to the configured gflow output dir).",
-)
-@click.option(
-    "--project",
-    "project_id",
-    default=None,
-    callback=_validate_project_id,
-    help=(
-        "Project that owns the video. Resolved from the local catalog when "
-        "omitted; pass it explicitly for videos gflow didn't record."
-    ),
-)
-@click.option("--profile", default=None, help="Profile name (overrides default).")
-def upscale(
-    media_id: str,
-    scale: str,
-    out_dir: Path | None,
-    project_id: str | None,
-    profile: str | None,
-) -> None:
-    """Upscale or export MEDIA_ID to the requested --scale and save it locally."""
-    if not is_media_uuid(media_id):
-        raise click.BadParameter(
-            "MEDIA_ID must be a bare UUID (8-4-4-4-12 hex).", param_hint="MEDIA_ID"
-        )
-    profile_name = _resolve_profile(profile)
-    from gflow_cli.cli_image import resolve_upscale_project_id
-
-    resolved_project = resolve_upscale_project_id(
-        media_id=media_id, explicit=project_id, profile_name=profile_name
-    )
-    provider_dir = _make_provider_dir(profile_name)
-    settings = get_settings()
-    run_with_handlers(
-        lambda: _run_video_upscale(
-            profile_dir=provider_dir,
-            headless=settings.headless,
-            media_id=media_id,
-            project_id=resolved_project,
-            scale=scale.lower(),
-            out_dir=out_dir,
-        ),
-        cli_command="video upscale",
-    )
-
-
-async def _run_video_upscale(
-    *,
-    profile_dir: Path,
-    headless: bool,
-    media_id: str,
-    project_id: str,
-    scale: str,
-    out_dir: Path | None,
-) -> None:
-    from datetime import date
-
-    from gflow_cli._cli_helpers import safe_path_text
-
-    settings = get_settings()
-    output_root = out_dir if out_dir is not None else settings.output_dir
-    ext = "gif" if scale == "270p" else "mp4"
-    out_path = output_root / "videos" / date.today().isoformat() / f"{media_id}_{scale}.{ext}"
-
-    async with FlowApiClient(
-        profile_dir=profile_dir,
-        headless=headless,
-        out_dir=output_root,
-    ) as client:
-        console.print(f"Upscaling video [bold]{media_id}[/bold] to {scale}...")
-        target = await client.upsample_video(
-            media_id=media_id,
-            project_id=project_id,
-            scale=scale,
-            out_path=out_path,
-        )
-        console.print(f"[bold green]Saved:[/bold green] {safe_path_text(target)}")
+video.add_command(upscale)
+video.add_command(edit)
+video.add_command(transcribe)
+video.add_command(captions)

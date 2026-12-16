@@ -23,13 +23,14 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from pathlib import Path
+    from collections.abc import Mapping, Sequence
 
+    from gflow_cli.api.dto import GeneratedImage
     from gflow_cli.config import UiMode
     from gflow_cli.tools.invocation import AppliedTool
 
@@ -40,7 +41,17 @@ __all__ = [
     "AgentInstruction",
     "Model",
     "ProjectBrief",
+    "ThinkingLevel",
     "build_agent_brief_cards",
+    "IMAGES_MISSING_HINT",
+    "images_missing_warning",
+    "PARTIAL_RESULT_EXIT_CODE",
+    "exit_if_partial",
+    "partial_missing_ids",
+    "partial_result_fields",
+    "TINY_IMAGE_BYTES",
+    "describe_result_warning",
+    "saved_images_warnings",
     "_build_batch_generate_images_body",
 ]
 
@@ -54,12 +65,192 @@ _RECAPTCHA_APP_TYPE = "RECAPTCHA_APPLICATION_TYPE_WEB"
 _IMAGE_INPUT_TYPE_REFERENCE = "IMAGE_INPUT_TYPE_REFERENCE"
 
 
+IMAGES_MISSING_HINT = (
+    "Flow returned fewer images than requested. The returned images are kept; "
+    "check the project in Flow before requesting the rest."
+)
+
+
+def images_missing_warning(requested: int, returned: int) -> list[dict[str, Any]]:
+    """#1489: the ``warnings`` entry for a reply with fewer images than requested, else ``[]``."""
+    if returned >= requested:
+        return []
+    return [{"type": "images_missing", "requested": requested, "returned": returned}]
+
+
+#: #1477: the CLI exit code of a multi-image run that saved some of its images. Not an
+#: error, so outside ``errors.EXIT_CODE_MAP`` (like doctor's 33) and the same in both
+#: modes: 10-39 are taken, 40-63 are the stable core's cause range, 64-78 the BSD sysexits.
+PARTIAL_RESULT_EXIT_CODE = 80
+
+
+def partial_result_fields(
+    requested: int, returned: int, missing_media_ids: Sequence[str]
+) -> dict[str, Any]:
+    """#1477: the members of a result whose downloads stopped part-way, else ``{}``.
+
+    ``returned`` counts the saved files. ``charged`` is ``no`` (images spend daily
+    quota, not credits); ``reconcile`` means fetch the missing ids, not regenerate.
+    """
+    from gflow_cli.errors import outcome_members  # lazy: keep the api layer import-light
+
+    if not missing_media_ids:
+        return {}
+    return {
+        "partial": True,
+        "requested": requested,
+        "returned": returned,
+        "missing_media_ids": list(missing_media_ids),
+        **outcome_members("no", "reconcile"),
+    }
+
+
+def partial_missing_ids(
+    images: Sequence[GeneratedImage], saved_paths: Sequence[Path], exc: BaseException
+) -> list[str] | None:
+    """#1477: the unsaved media ids when a download raised after a file was saved.
+
+    ``None`` keeps the failure path: no file saved, or an interrupt / cancel
+    (not an ``Exception``), which must never read as a finished partial result.
+    """
+    if not saved_paths or not isinstance(exc, Exception):
+        return None
+    import structlog
+
+    from gflow_cli.redaction import redact_sensitive_text
+
+    missing = [image.media_name for image in images[len(saved_paths) :]]
+    structlog.get_logger(__name__).warning(
+        "image.partial_download",
+        flow_media_ids=missing,
+        saved=len(saved_paths),
+        error_class=type(exc).__name__,
+        error=redact_sensitive_text(str(exc)),
+    )
+    return missing
+
+
+def exit_if_partial(images: Sequence[GeneratedImage], saved_paths: Sequence[Path]) -> None:
+    """#1477: exit 80 once a partial result has been printed and recorded."""
+    if len(saved_paths) < len(images):
+        raise SystemExit(PARTIAL_RESULT_EXIT_CODE)
+
+
+#: #1534: a saved image smaller than this is probably a placeholder or an error image.
+TINY_IMAGE_BYTES = 8 * 1024
+#: #1534: Flow's sizes are near, not exact, ratios (1376x768 for 16:9 is 0.8 % off); the
+#: closest supported ratios (4:5 vs 3:4, 5:4 vs 4:3) are 6.25 % apart, so 5 % catches one.
+_ASPECT_TOLERANCE_PCT = 5
+
+
+def saved_images_warnings(
+    req: GenerateImageRequest,
+    images: Sequence[GeneratedImage],
+    saved_paths: Sequence[Path],
+    reference_files: Sequence[Path] = (),
+) -> list[dict[str, Any]]:
+    """#1534: check each saved image against its request; warnings only, the file is kept.
+
+    ``aspect_mismatch`` (decoded size off the requested ratio by more than 5 %),
+    ``echoed_reference`` (byte-identical to a local reference: ``reference_files``, the
+    request's ``ref_paths``, or a ref's ``local_path``/``local_sha256``) and ``tiny_file``
+    (under 8 KB). Zero cost: one read of a file just written, no network. Advisory: an
+    unexpected error is logged and yields ``[]``, never failing a run Flow may have billed.
+    """
+    try:
+        return _saved_images_warnings(req, images, saved_paths, reference_files)
+    except Exception as exc:  # noqa: BLE001 - a report must never fail a finished run
+        import structlog
+
+        structlog.get_logger(__name__).warning(
+            "image.result_check_failed", error_class=type(exc).__name__
+        )
+        return []
+
+
+def _saved_images_warnings(
+    req: GenerateImageRequest,
+    images: Sequence[GeneratedImage],
+    saved_paths: Sequence[Path],
+    reference_files: Sequence[Path],
+) -> list[dict[str, Any]]:
+    import hashlib
+
+    import structlog
+
+    from gflow_cli.storage import is_cloud_path
+
+    refs = {r.local_sha256 for r in req.refs if r.local_sha256}
+    files = {
+        *reference_files,
+        *req.ref_paths,
+        *(Path(r.local_path) for r in req.refs if r.local_path),
+    }
+    for file in files:
+        try:
+            refs.add(hashlib.sha256(file.read_bytes()).hexdigest())
+        except OSError:
+            continue  # a reference gone since the upload has nothing to compare with
+    want = ASPECT_TO_CLI.get(req.aspect)
+    warnings: list[dict[str, Any]] = []
+    for image, path in zip(images, saved_paths, strict=False):  # saved_paths is a prefix
+        if is_cloud_path(path):  # shortcut: no read-back of an upload; check if users ask
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        found = _image_warnings(data, want, refs)
+        for warning in found:
+            warning["media_name"] = image.media_name
+            structlog.get_logger(__name__).warning("image.result_check", **warning)
+        warnings.extend(found)
+    return warnings
+
+
+def _image_warnings(data: bytes, want: str | None, refs: set[str]) -> list[dict[str, Any]]:
+    import hashlib
+
+    from gflow_cli.paths import image_dimensions, jpeg_exif_orientation
+
+    found: list[dict[str, Any]] = []
+    if want is not None and (size := image_dimensions(data)) is not None:
+        w, h = size if jpeg_exif_orientation(data) < 5 else size[::-1]  # displayed size
+        a, b = (int(x) for x in want.split(":"))
+        if abs(w * b - h * a) * 100 > h * a * _ASPECT_TOLERANCE_PCT:
+            found.append({"type": "aspect_mismatch", "requested": want, "width": w, "height": h})
+    if refs and hashlib.sha256(data).hexdigest() in refs:
+        found.append({"type": "echoed_reference"})
+    if len(data) < TINY_IMAGE_BYTES:
+        found.append({"type": "tiny_file", "bytes": len(data), "min_bytes": TINY_IMAGE_BYTES})
+    return found
+
+
+def describe_result_warning(warning: Mapping[str, Any]) -> str:
+    """#1534: the console line for one :func:`saved_images_warnings` entry."""
+    media = warning.get("media_name", "")
+    kind = warning.get("type")
+    if kind == "aspect_mismatch":
+        got = f"{warning['width']}x{warning['height']}"
+        return f"Warning: {media} is {got}, not the requested {warning['requested']}."
+    if kind == "echoed_reference":
+        return f"Warning: {media} is byte-identical to a reference image."
+    if kind in (
+        "project_title_unconfirmed",
+        "character_media_unread",
+        "character_image_download_failed",
+        "catalog_not_updated",
+    ):
+        return f"Warning: {warning['message']}"
+    return f"Warning: {media} is only {warning.get('bytes')} bytes; it may be a placeholder."
+
+
 class Aspect(StrEnum):
     """Image aspect ratio — wire format `IMAGE_ASPECT_RATIO_*`.
 
-    PORTRAIT (9:16) and LANDSCAPE_FOUR_THREE (4:3) and SQUARE (1:1) confirmed
-    by samples. LANDSCAPE (16:9) and PORTRAIT_THREE_FOUR (3:4) inferred from
-    naming pattern; verify on first capture.
+    The five classic ratios (9:16, 16:9, 1:1, 4:3, 3:4) have measured direct-HTTP
+    wire codes. The nine additional ratios (#1967) are selected through Flow's
+    `flow.google.com` aspect dropdown.
     """
 
     PORTRAIT = "IMAGE_ASPECT_RATIO_PORTRAIT"
@@ -69,6 +260,16 @@ class Aspect(StrEnum):
     LANDSCAPE_FOUR_THREE = "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE"
     # inferred by naming pattern; verify on first capture
     PORTRAIT_THREE_FOUR = "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR"
+    # Additional Flow aspect-dropdown ratios (#1967; UI-routed, direct wire unmeasured)
+    LANDSCAPE_EIGHT_ONE = "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE"
+    LANDSCAPE_FOUR_ONE = "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE"
+    LANDSCAPE_TWENTY_ONE_NINE = "IMAGE_ASPECT_RATIO_LANDSCAPE_TWENTY_ONE_NINE"
+    LANDSCAPE_THREE_TWO = "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO"
+    LANDSCAPE_FIVE_FOUR = "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR"
+    PORTRAIT_ONE_EIGHT = "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT"
+    PORTRAIT_ONE_FOUR = "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR"
+    PORTRAIT_TWO_THREE = "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE"
+    PORTRAIT_FOUR_FIVE = "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE"
 
     @classmethod
     def from_cli(cls, cli: str | None) -> Aspect:
@@ -99,6 +300,7 @@ class Model(StrEnum):
     GEM_PIX_2 = "GEM_PIX_2"
     IMAGEN_3_5 = "IMAGEN_3_5"
     HARBOR_SEAL = "HARBOR_SEAL"
+    BELUGA_THINKING_MED = "BELUGA_THINKING_MED"
 
     @classmethod
     def from_cli(cls, cli: str | None) -> Model:
@@ -122,6 +324,50 @@ class Model(StrEnum):
         return _MODEL_FROM_CLI[key]
 
 
+class ThinkingLevel(StrEnum):
+    """Image thinking-level tier in Flow's settings pane (Low / Medium / High)."""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+    @classmethod
+    def from_cli(cls, cli: str | None) -> ThinkingLevel | None:
+        if cli is None:
+            return None
+        key = cli.strip().lower()
+        if key not in _THINKING_LEVEL_FROM_CLI:
+            msg = f"Unknown thinking level {cli!r}; choose from {sorted({t.value for t in cls})}"
+            raise ValueError(msg)
+        return _THINKING_LEVEL_FROM_CLI[key]
+
+    def radio_index(self, option_count: int) -> int:
+        """Map this level to its locale-invariant left-to-right radio index."""
+        if option_count == 3:
+            return {
+                ThinkingLevel.LOW: 0,
+                ThinkingLevel.MEDIUM: 1,
+                ThinkingLevel.HIGH: 2,
+            }[self]
+        if option_count == 2:
+            if self is ThinkingLevel.MEDIUM:
+                msg = "Flow's 2-option thinking-level toggle offers only low and high (not medium)"
+                raise ValueError(msg)
+            return 0 if self is ThinkingLevel.LOW else 1
+        msg = f"Unexpected thinking-level toggle option count: {option_count}"
+        raise ValueError(msg)
+
+
+_THINKING_LEVEL_FROM_CLI: Mapping[str, ThinkingLevel] = MappingProxyType(
+    {
+        "low": ThinkingLevel.LOW,
+        "minimal": ThinkingLevel.LOW,
+        "medium": ThinkingLevel.MEDIUM,
+        "high": ThinkingLevel.HIGH,
+    },
+)
+
+
 # Module-level immutable alias maps — built once, not per-call.
 _ASPECT_FROM_CLI: Mapping[str, Aspect] = MappingProxyType(
     {
@@ -130,8 +376,18 @@ _ASPECT_FROM_CLI: Mapping[str, Aspect] = MappingProxyType(
         "1:1": Aspect.SQUARE,
         "4:3": Aspect.LANDSCAPE_FOUR_THREE,
         "3:4": Aspect.PORTRAIT_THREE_FOUR,
+        "8:1": Aspect.LANDSCAPE_EIGHT_ONE,
+        "4:1": Aspect.LANDSCAPE_FOUR_ONE,
+        "21:9": Aspect.LANDSCAPE_TWENTY_ONE_NINE,
+        "3:2": Aspect.LANDSCAPE_THREE_TWO,
+        "5:4": Aspect.LANDSCAPE_FIVE_FOUR,
+        "1:8": Aspect.PORTRAIT_ONE_EIGHT,
+        "1:4": Aspect.PORTRAIT_ONE_FOUR,
+        "2:3": Aspect.PORTRAIT_TWO_THREE,
+        "4:5": Aspect.PORTRAIT_FOUR_FIVE,
     },
 )
+ASPECT_TO_CLI: Mapping[Aspect, str] = MappingProxyType({v: k for k, v in _ASPECT_FROM_CLI.items()})
 
 _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
     {
@@ -161,6 +417,14 @@ _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
         "nanobanana2lite": Model.HARBOR_SEAL,
         "nano-lite": Model.HARBOR_SEAL,
         "nano_lite": Model.HARBOR_SEAL,
+        # BELUGA_THINKING_MED — Nano Banana 3 (catalog family: paper_volcano)
+        "beluga_thinking_med": Model.BELUGA_THINKING_MED,
+        "beluga-thinking-med": Model.BELUGA_THINKING_MED,
+        "nano3": Model.BELUGA_THINKING_MED,
+        "nano-3": Model.BELUGA_THINKING_MED,
+        "nano-banana-3": Model.BELUGA_THINKING_MED,
+        "nano_banana_3": Model.BELUGA_THINKING_MED,
+        "nanobanana3": Model.BELUGA_THINKING_MED,
         # IMAGEN_3_5 — Imagen 4 (no longer in Flow's menu since 2026-08-26)
         "imagen_3_5": Model.IMAGEN_3_5,
         "imagen-3-5": Model.IMAGEN_3_5,
@@ -176,16 +440,19 @@ MODEL_LABELS: Mapping[Model, str] = MappingProxyType(
         Model.NARWHAL: "Nano Banana 2.1 (labs last showed Nano Banana 2)",
         Model.GEM_PIX_2: "Nano Banana Pro",
         Model.HARBOR_SEAL: "Nano Banana 2 Lite",
+        Model.BELUGA_THINKING_MED: "Nano Banana 3",
         Model.IMAGEN_3_5: "Imagen 4 (not in Flow's menu)",
     },
 )
 
 # Per-model I2I reference-image cap (live-observed). Flow silently keeps only
 # the first N references when more are attached, so the request is rejected up
-# front rather than letting the caller believe every ref was used. NARWHAL
-# (Nano Banana 2) and GEM_PIX_2 (Nano Pro) accept 10; IMAGEN_3_5 (Imagen 4)
-# accepts 3. MAX_IMAGE_REFERENCES is the ceiling for any (incl. future) model.
-MAX_IMAGE_REFERENCES = 10
+# front rather than letting the caller believe every ref was used.
+# BELUGA_THINKING_MED (Nano Banana 3) accepts 14; NARWHAL (Nano Banana 2.1) and
+# GEM_PIX_2 (Nano Pro) accept 10; IMAGEN_3_5 (Imagen 4) accepts 3.
+# MAX_IMAGE_REFERENCES is the ceiling for any (incl. future) model.
+MAX_IMAGE_REFERENCES = 14
+_DEFAULT_IMAGE_REFERENCE_CAP = 10
 _IMAGE_REFERENCE_CAP: Mapping[Model, int] = MappingProxyType(
     {
         Model.NARWHAL: 10,
@@ -195,6 +462,9 @@ _IMAGE_REFERENCE_CAP: Mapping[Model, int] = MappingProxyType(
         # A too-low cap refuses up front; a too-high one silently drops billed refs.
         # Raise it to what a live i2i with 4+ references actually keeps.
         Model.HARBOR_SEAL: 3,
+        # Live-measured on flow.google.com (#1922, matching HTrJv slot 14): 14 refs
+        # complete end-to-end; attaching 15 chips still serializes only 14 on ogiZ0b.
+        Model.BELUGA_THINKING_MED: 14,
         Model.IMAGEN_3_5: 3,
     },
 )
@@ -203,11 +473,11 @@ _IMAGE_REFERENCE_CAP: Mapping[Model, int] = MappingProxyType(
 def reference_cap_for(model: Model) -> int:
     """Maximum number of I2I reference images *model* accepts.
 
-    Unknown/future models fall back to :data:`MAX_IMAGE_REFERENCES` rather than
-    raising, so adding a `Model` member without a cap entry degrades to the
-    ceiling instead of a `KeyError` at request-build time.
+    Unknown/future models fall back to :data:`_DEFAULT_IMAGE_REFERENCE_CAP` (10)
+    rather than raising, avoiding silently allowing uncapped truncation while
+    keeping :data:`MAX_IMAGE_REFERENCES` as the highest cap across mapped models.
     """
-    return _IMAGE_REFERENCE_CAP.get(model, MAX_IMAGE_REFERENCES)
+    return _IMAGE_REFERENCE_CAP.get(model, _DEFAULT_IMAGE_REFERENCE_CAP)
 
 
 def model_aliases(model: Model) -> list[str]:
@@ -258,9 +528,10 @@ class ImageRef:
     local_sha256: str = ""
     #: True only for an image already in the project being driven: one this run
     #: generated (``"ref": "batch:N"``) or uploaded (a local-file ref), #913. On
-    #: flow.google.com only such a ref is referenced in place; a UUID ref from anywhere
-    #: else stays unported (exit 36). A catalogued image recorded in the target project
-    #: counts too (#995, :func:`recorded_in_project`).
+    #: flow.google.com only such a ref is referenced in place by the composer. A catalogued
+    #: image recorded in the target project counts too (#995, :func:`recorded_in_project`).
+    #: Any other UUID ref goes by id over direct HTTP where its shape is measured (#933),
+    #: and is otherwise unported (exit 36).
     in_project: bool = False
 
     def __post_init__(self) -> None:
@@ -354,6 +625,17 @@ class AgentInstruction:
             return f"{first_line[:57]}…" if len(first_line) > 58 else first_line  # noqa: PLR2004
         ref = self.image_media_ids or self.character_ids
         return f"Reference {ref[0][:8]}" if ref else "Instruction"
+
+    def as_card(self) -> dict[str, Any]:
+        """The card's stable JSON shape, shared by `gflow instructions --json` and MCP."""
+        return {
+            "id": self.id,
+            "title": self.resolved_title(),
+            "enabled": self.enabled,
+            "text": self.text,
+            "image_media_ids": list(self.image_media_ids),
+            "character_ids": list(self.character_ids),
+        }
 
 
 def build_agent_brief_cards(
@@ -491,6 +773,8 @@ class GenerateImageRequest:
     # Requested Flow UI arm (#299) from --ui-mode; None → resolve from
     # GFLOW_CLI_UI_MODE / default at the transport. Not sent on the wire.
     ui_mode: UiMode | None = None
+    # Requested Flow image thinking level (None → leave Flow's toggle untouched).
+    thinking_level: ThinkingLevel | None = None
 
     def __post_init__(self) -> None:
         if not self.prompt or not self.prompt.strip():

@@ -83,7 +83,7 @@ def _patch_verdict(
 def _bundled_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("gflow_cli.browser_manager.channel_for_profile", lambda _p: None)
     monkeypatch.setattr(
-        "gflow_cli.browser_manager.ensure_profile_engine_compatible", lambda _p, _c: None
+        "gflow_cli.browser_manager.ensure_profile_engine_compatible", lambda _p, _c, **_kw: None
     )
 
 
@@ -152,6 +152,36 @@ async def test_launches_the_stealth_chrome_off_screen(
 
 
 @pytest.mark.asyncio
+async def test_a_configured_binary_is_what_renew_launches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stealth_launches: list[dict[str, object]],
+) -> None:
+    """ghostflow: renew launches clip_fixer's stealth Chrome, and the marker's
+    Google-Chrome warning is not printed when CHROME_BINARY is configured."""
+    from structlog.testing import capture_logs
+
+    binary = tmp_path / "helium-browser"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.setenv("CHROME_BINARY", str(binary))
+
+    mock_ap, _page, events = _playwright_mock()
+    monkeypatch.setattr("gflow_cli.auth.strategies.async_playwright", mock_ap)
+    _patch_verdict(monkeypatch, events, FlowSessionOutcome.AUTHENTICATED)
+
+    with capture_logs() as logs:
+        await renew.renew_profile(tmp_path)
+
+    assert stealth_launches == [{"profile_dir": tmp_path, "visible": False, "proxy": None}]
+    assert not [
+        entry
+        for entry in logs
+        if entry.get("event") == "browser_manager.chrome_marker_but_unavailable"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_navigation_failure_still_returns_the_oracle_verdict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -174,7 +204,7 @@ async def test_engine_downgrade_refuses_before_any_browser(
     monkeypatch.setattr("gflow_cli.auth.strategies.async_playwright", mock_ap)
     _patch_verdict(monkeypatch, events, FlowSessionOutcome.AUTHENTICATED)
 
-    def _refuse(_p: Path, _c: str | None) -> None:
+    def _refuse(_p: Path, _c: str | None, **_kw: object) -> None:
         raise ProfileEngineDowngradeError("newer profile")
 
     monkeypatch.setattr("gflow_cli.browser_manager.ensure_profile_engine_compatible", _refuse)

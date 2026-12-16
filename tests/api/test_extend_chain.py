@@ -24,7 +24,7 @@ import pytest
 
 from gflow_cli.api.extend_chain import ExtendChainResult, run_extend_chain
 from gflow_cli.api.video_extend import ExtendStarted
-from gflow_cli.errors import WafRejectionError
+from gflow_cli.errors import WafRejectionError, WireFormatError, is_retryable
 
 MEDIA = "b9458021-fc2d-4d95-ab53-cf844c6f1079"
 PROJECT = "7d3d6bd9-a39f-4c2d-b772-146e73e539cf"
@@ -175,8 +175,8 @@ async def test_resume_continues_at_the_given_position() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_failed_poll_names_the_billed_segment() -> None:
-    """#1201: the segment is submitted and billed; its id must survive a poll failure."""
+async def test_a_failed_poll_names_the_in_flight_segment() -> None:
+    """#1201: the submitted segment remains uncertain, but its id survives a poll failure."""
     from gflow_cli.errors import FlowApiError
 
     class _PollFails(_FakeClient):
@@ -188,6 +188,9 @@ async def test_a_failed_poll_names_the_billed_segment() -> None:
     )
     assert result.credits_spent == 10
     assert getattr(result.error, "operation_id", "") == "media-1"
+    assert result.error is not None
+    assert result.error.resolved_next_action() == "reconcile"
+    assert "retry" not in (result.error.remediation_hint or "").lower()
 
 
 @pytest.mark.asyncio
@@ -206,3 +209,224 @@ async def test_a_retryable_poll_failure_after_submit_says_reconcile() -> None:
     assert isinstance(err, RateLimitError)
     assert (err.charged, err.resolved_next_action(), err.retryable) == ("maybe", "reconcile", False)
     assert "retry" not in (err.remediation_hint or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_pre_submit_failure_after_a_completed_segment_is_not_retryable() -> None:
+    from gflow_cli.errors import UiSelectorDriftError, is_retryable
+
+    class _SecondSubmitDrifts(_FakeClient):
+        async def extend_video(self, **kwargs: Any) -> ExtendStarted:
+            self._n += 1
+            if self._n == 2:
+                raise UiSelectorDriftError(detail="segment settings drift", charged="no")
+            self.events.append(f"submit{self._n}")
+            return ExtendStarted(
+                media_id=f"media-{self._n}",
+                workflow_id=f"wf-{self._n}",
+                model_key="veo_3_1_extension_lite",
+                unit_cost=10,
+            )
+
+    result = await run_extend_chain(
+        _SecondSubmitDrifts(),
+        media_id=MEDIA,
+        project_id=PROJECT,
+        scene_id=SCENE,
+        prompts=["a", "b"],
+    )
+
+    assert result.error is not None
+    assert result.error.charged == "yes"
+    assert result.error.resolved_next_action() == "none"
+    assert is_retryable(result.error) is False
+    assert result.error.to_problem_details()["charged"] == "yes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_type,action",
+    [("content", "fix_input"), ("auth", "reauth"), ("missing", "reauth")],
+)
+async def test_poll_failure_preserves_non_retry_advice_and_segment_hint(
+    error_type: str, action: str
+) -> None:
+    from gflow_cli.errors import AuthExpiredError, AuthMissingError, ContentPolicyError
+
+    error = {
+        "content": ContentPolicyError("unsafe prompt"),
+        "auth": AuthExpiredError("expired"),
+        # A class whose default is charged="no": the accepted segment must not read uncharged.
+        "missing": AuthMissingError("browser context gone"),
+    }[error_type]
+    original_hint = error.remediation_hint
+
+    class _PollFails(_FakeClient):
+        async def poll_video_status(self, media_id: str, **_k: Any) -> Any:
+            raise error
+
+    result = await run_extend_chain(
+        _PollFails(), media_id=MEDIA, project_id=PROJECT, scene_id=SCENE, prompts=["a"]
+    )
+    assert result.error is error
+    # The only segment is in flight: not proven billed, never reported uncharged either.
+    assert error.charged == "maybe"
+    assert error.resolved_next_action() == action
+    assert error.retryable is False
+    hint = error.remediation_hint or ""
+    assert hint.startswith("Flow took segment 1 (media-1)")
+    assert hint.endswith((original_hint or "").strip())
+    assert error.operation_id == "media-1"
+
+
+@pytest.mark.asyncio
+async def test_poll_failure_after_a_finished_segment_is_charged() -> None:
+    from gflow_cli.errors import GFlowError
+
+    class _SecondPollFails(_FakeClient):
+        async def poll_video_status(self, media_id: str, **_k: Any) -> Any:
+            self.events.append(f"poll-{media_id}")
+            if media_id == "media-2":
+                raise GFlowError("poll failed", charged="no")
+            return object()
+
+    result = await run_extend_chain(
+        _SecondPollFails(),
+        media_id=MEDIA,
+        project_id=PROJECT,
+        scene_id=SCENE,
+        prompts=["a", "b"],
+    )
+
+    assert result.error is not None
+    assert (result.error.charged, result.error.next_action, result.error.retryable) == (
+        "yes",
+        "reconcile",
+        False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_value_error_after_a_finished_segment_reports_prior_charge() -> None:
+    from gflow_cli.errors import WireFormatError
+
+    class _SecondSubmitValueError(_FakeClient):
+        async def extend_video(self, **kwargs: Any) -> ExtendStarted:
+            if self._n == 0:
+                return await super().extend_video(**kwargs)
+            raise WireFormatError("unexpected response shape")
+
+    result = await run_extend_chain(
+        _SecondSubmitValueError(),
+        media_id=MEDIA,
+        project_id=PROJECT,
+        scene_id=SCENE,
+        prompts=["a", "b"],
+    )
+
+    assert result.completed_media_ids == ["media-1"]
+    assert result.error is not None
+    assert (result.error.charged, result.error.resolved_next_action()) == ("yes", "reconcile")
+    assert "retry" not in (result.error.remediation_hint or "").lower()
+    assert "completed segments are already billed" in (result.error.remediation_hint or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_value_error_from_poll_keeps_in_flight_segment_uncertain() -> None:
+    class _PollValueError(_FakeClient):
+        async def poll_video_status(self, media_id: str, **_k: Any) -> Any:
+            raise ValueError("unexpected status shape")
+
+    result = await run_extend_chain(
+        _PollValueError(), media_id=MEDIA, project_id=PROJECT, scene_id=SCENE, prompts=["a"]
+    )
+
+    assert result.error is not None
+    assert (result.error.charged, result.error.resolved_next_action()) == ("maybe", "reconcile")
+    assert result.error.operation_id == "media-1"
+    assert "retry" not in (result.error.remediation_hint or "").lower()
+    assert isinstance(result.error.__cause__, ValueError)
+
+
+@pytest.mark.asyncio
+async def test_untyped_poll_error_returns_result_with_reconcile_1761() -> None:
+    """#1761: an untyped poll failure never escapes, and is not reported as a wire format
+    error: only a ``ValueError`` from the parser is."""
+
+    class _PollRuntimeError(_FakeClient):
+        async def poll_video_status(self, media_id: str, **_k: Any) -> Any:
+            raise RuntimeError("page went away")
+
+    result = await run_extend_chain(
+        _PollRuntimeError(), media_id=MEDIA, project_id=PROJECT, scene_id=SCENE, prompts=["a"]
+    )
+
+    assert result.error is not None
+    assert (result.error.charged, result.error.resolved_next_action()) == ("maybe", "reconcile")
+    assert is_retryable(result.error) is False
+    assert not isinstance(result.error, WireFormatError)
+    assert "page went away" in (result.error.detail or "")
+    assert result.error.operation_id == "media-1"
+    assert isinstance(result.error.__cause__, RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_on_submitted_keeps_the_segments_and_the_spend_1761() -> None:
+    """#1761: the recorder hook fails after Flow took segment 2; nothing billed is lost."""
+    calls: list[str] = []
+
+    def on_submitted(started: ExtendStarted) -> None:
+        calls.append(started.media_id)
+        if len(calls) == 2:
+            raise RuntimeError("recorder broke")
+
+    result = await run_extend_chain(
+        _FakeClient(),
+        media_id=MEDIA,
+        project_id=PROJECT,
+        scene_id=SCENE,
+        prompts=["a", "b"],
+        on_submitted=on_submitted,
+    )
+
+    assert result.error is not None
+    assert result.completed_media_ids == [calls[0]]
+    assert result.credits_spent == 20
+    assert result.error.operation_id == calls[1]
+    assert (result.error.charged, result.error.resolved_next_action()) == ("yes", "reconcile")
+    assert result.error.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_first_submit_wire_error_does_not_claim_completed_segments() -> None:
+    from gflow_cli.errors import WireFormatError
+
+    class _MalformedSubmit(_FakeClient):
+        async def extend_video(self, **_kwargs: Any) -> ExtendStarted:
+            raise WireFormatError("missing generated media")
+
+    result = await run_extend_chain(
+        _MalformedSubmit(), media_id=MEDIA, project_id=PROJECT, scene_id=SCENE, prompts=["a"]
+    )
+
+    assert result.error is not None
+    assert (
+        "completed segments are already billed" not in (result.error.remediation_hint or "").lower()
+    )
+
+
+@pytest.mark.asyncio
+async def test_invalid_first_segment_prompt_is_pre_submit() -> None:
+    from gflow_cli.errors import ConfigurationError
+
+    class _ValidatingClient(_FakeClient):
+        async def extend_video(self, **kwargs: Any) -> ExtendStarted:
+            assert kwargs["prompt"].isspace()
+            raise ValueError("prompt must not be empty")
+
+    result = await run_extend_chain(
+        _ValidatingClient(), media_id=MEDIA, project_id=PROJECT, scene_id=SCENE, prompts=["   "]
+    )
+
+    assert isinstance(result.error, ConfigurationError)
+    assert (result.error.charged, result.error.resolved_next_action()) == ("no", "fix_input")

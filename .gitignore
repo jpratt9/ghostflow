@@ -62,7 +62,10 @@ gflow-output/
 *.png
 *.jpg
 *.jpeg
-!docs/**/*.png         # docs images are OK
+# docs images are OK
+!docs/**/*.png
+# the website's media, published by pages.yml
+!website/landing/*.png
 !tests/fixtures/**/*.png
 !test_assets/fixtures/**/*.jpg
 !test_assets/fixtures/**/*.jpeg
@@ -129,3 +132,16 @@ scripts/dev/har-spike/.npm-cache/
 # MCPJam bridge spike (scripts/dev/mcpjam): local npm install, never committed
 scripts/dev/mcpjam/node_modules/
 .junit/
+
+# sharpit reports (local `pytest --sharpit` and CI write them at the repo root)
+sharpit-report.json
+sharpit-junit.xml
+
+# Agent run logs and other local-only working notes (skills/workflow)
+.local/
+
+# Plans, scenarios, specs and spike records stay in .local/plans/ (see check_repo_hygiene.py).
+# Files tracked before 2026-12-07 stay tracked.
+docs/superpowers/plans/
+docs/superpowers/specs/
+docs/superpowers/spikes/

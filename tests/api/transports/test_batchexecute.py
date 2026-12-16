@@ -26,8 +26,18 @@ POSTER_URL = (
 )
 
 
-def _record(status: int, *, done_urls: bool = False, size: int | None = None) -> list[Any]:
-    """The record shared by YhhmEf / jwpduf / as29s, exactly as captured."""
+def _record(
+    status: int,
+    *,
+    done_urls: bool = False,
+    size: int | None = None,
+    error: tuple[int, str] | None = None,
+) -> list[Any]:
+    """The record shared by YhhmEf / jwpduf / as29s, exactly as captured.
+
+    ``error`` is the failed record's status-cell tail from #1111:
+    ``[status, [code, text], [text]]``.
+    """
     details: list[Any] = [
         [1788563121, 855319000],
         PROMPT,
@@ -37,7 +47,7 @@ def _record(status: int, *, done_urls: bool = False, size: int | None = None) ->
         None,
         [None, [["abra_t2v_8s", 1, None, None, 2, 1]], [[None, None, [[[PROMPT]]]]], None, 1],
         None,
-        [status],
+        [status] if error is None else [status, [error[0], error[1]], [error[1]]],
         1,
     ]
     if done_urls:
@@ -170,6 +180,55 @@ def test_unknown_status_is_failed_and_keeps_the_raw_value() -> None:
     assert rec.status == 7
 
 
+def test_failed_record_carries_flows_error_code_and_text() -> None:
+    """#1111: the terminal record's status cell carries Flow's own error."""
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    rec = generation_record(
+        "jwpduf",
+        poll_payload(4, error=(13, "Generation job finished with state: FAILED")),
+    )
+    assert rec.is_failed and rec.status == 4
+    assert rec.error_code == 13
+    assert rec.error_message == "Generation job finished with state: FAILED"
+    assert rec.failure_message == (
+        "Flow failed the generation (code 13): Generation job finished with state: FAILED"
+    )
+
+
+def test_records_without_a_flow_error_have_no_error_fields() -> None:
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    running = generation_record("jwpduf", poll_payload(2))
+    assert (running.error_code, running.error_message) == (None, None)
+    assert running.failure_message == "migrated host reported status 2"
+    unknown = generation_record("jwpduf", poll_payload(7))
+    assert (unknown.error_code, unknown.error_message) == (None, None)
+    assert unknown.failure_message == "migrated host reported status 7"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [None],  # no pair
+        ["Generation job finished with state: FAILED"],  # text where the pair belongs
+        [[13]],  # pair without text
+        [["13", "Generation job finished with state: FAILED"]],  # code not an int
+        [[13, None]],  # text not a string
+        [[13, ""]],  # empty text: nothing to name
+    ],
+)
+def test_a_malformed_error_tail_keeps_the_bare_status(tail: list[Any]) -> None:
+    """#1111: only ``[code, text]`` names Flow's error; any other tail falls back."""
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    payload = poll_payload(4)
+    payload[2][0][0][5][8] = [4, *tail]
+    rec = generation_record("jwpduf", payload)
+    assert rec.is_failed and rec.status == 4
+    assert rec.failure_message == "migrated host reported status 4"
+
+
 def test_drift_raises_wire_format_error_with_redacted_discovery_head() -> None:
     from gflow_cli.api.transports.batchexecute import generation_record
 
@@ -180,6 +239,88 @@ def test_drift_raises_wire_format_error_with_redacted_discovery_head() -> None:
     assert "YhhmEf" in msg
     assert token not in msg
     assert len(msg) < 600
+
+
+def test_a_token_cut_by_the_head_window_leaves_no_fragment() -> None:
+    """The head was once sliced to 200 chars before the token regex ran, so a token
+    starting near the cut survived as a fragment below that regex's 120-char floor.
+    Placed so ~90 chars of it fall inside the window; none may reach the error."""
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    token = "0cAFcWe" + "Q7_x-" * 400
+    payload = [None, 881, [["p" * 90, token]]]
+    with pytest.raises(WireFormatError) as exc_info:
+        generation_record("maseQ", payload)
+    head = str(exc_info.value.discovery["payload_head"])
+    assert "Q7_x-Q7_x-" not in head
+    assert "0cAF" not in head
+
+
+def test_a_long_bearer_token_in_a_head_is_redacted_whole() -> None:
+    """CodeRabbit on #1302: the generic token rule ran before the Bearer rule, so it
+    replaced the first run and the Bearer rule could not reach the tail after the dot."""
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    payload = [None, 881, [["Bearer " + "A" * 150 + "." + "B" * 80]]]
+    with pytest.raises(WireFormatError) as exc_info:
+        generation_record("maseQ", payload)
+    assert "BBBB" not in str(exc_info.value.discovery["payload_head"])
+
+
+def test_a_token_cut_at_the_scrub_window_cannot_slide_into_the_head() -> None:
+    """CodeRabbit on #1302: the head scrubs only the first 4 KB. A token cut there was
+    a fragment below every floor, and once the long runs before it collapsed to
+    `<token>`, it moved into the 200-char head."""
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    filler = ["Z" * 2000] * 2  # two long runs: ~4 KB that collapse to ~30 chars
+    secret = "0cAFcWe" + "Q7_x-" * 400
+    payload = [None, 881, [[*filler, secret]]]
+    with pytest.raises(WireFormatError) as exc_info:
+        generation_record("maseQ", payload)
+    head = str(exc_info.value.discovery["payload_head"])
+    assert "Q7_x" not in head
+    assert "0cAF" not in head
+
+
+def test_an_at_value_cut_inside_its_timestamp_cannot_slide_into_the_head() -> None:
+    """CodeRabbit on #1302: a cut through the 13-digit timestamp left `<28 chars>:` plus
+    digits; stripping token chars stopped at the colon, so the XSRF prefix survived."""
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"  # 28 chars, the measured `at` length
+    # the 4 KB cut lands 12 digits into the timestamp
+    payload = [None, 881, [["Z" * 2000, "Z" * 2032, secret + ":1730000000000"]]]
+    with pytest.raises(WireFormatError) as exc_info:
+        generation_record("maseQ", payload)
+    assert secret[:12] not in str(exc_info.value.discovery["payload_head"])
+
+
+def test_a_head_that_json_cannot_encode_is_still_scrubbed() -> None:
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    token = "0cAFcWe" + "Q7_x-" * 40
+    payload = [None, 881, [[{1, 2}, token]]]  # a set: json.dumps raises, repr is used
+    with pytest.raises(WireFormatError) as exc_info:
+        generation_record("maseQ", payload)
+    head = str(exc_info.value.discovery["payload_head"])
+    assert "{1, 2}" in head
+    assert "Q7_x-Q7_x-" not in head
+
+
+def test_a_huge_unmatched_frame_builds_its_head_fast() -> None:
+    """Review of slice 1: two status observers build a WireFormatError for every frame
+    that does not match and drop it, so the head must not scrub a whole listing (459 KB
+    measured)."""
+    import time
+
+    from gflow_cli.api.transports.batchexecute import generation_record
+
+    payload = [None, 881, [["x@" + "a." * 20_000]]]  # HEAD before the fix: 7.6 s
+    started = time.perf_counter()
+    with pytest.raises(WireFormatError):
+        generation_record("jwpduf", payload)
+    assert time.perf_counter() - started < 0.5
 
 
 def test_record_matches_by_shape_not_position() -> None:
@@ -316,3 +457,51 @@ def test_no_ids_match_nothing_1112() -> None:
 
     rec = _r2v_record(2, wf=WF, media=MEDIA, ref=REF)
     assert generation_records_carrying("jwpduf", [None, None, [[rec]]], ()) == []
+
+
+# --- #1354: an /asb/ tile names its record by the poster token ------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "token"),
+    [
+        ("https://flow.google.com/asb/ANqvTOKEN", "ANqvTOKEN"),
+        ("https://flow.google.com/asb/ANqvTOKEN=s512-rw", "ANqvTOKEN"),
+        ("https://lh3.googleusercontent.com/asb/ANqv_x-Y1=w286-h512", "ANqv_x-Y1"),
+        ("https://flow-content.google/video/33333333-3333-4333-8333-333333333333", None),
+        ("https://flow.google.com/asb/", None),
+        ("", None),
+        (None, None),
+        ("https://[::1/asb/ANqvTOKEN", None),  # urlsplit raises on the unclosed bracket
+    ],
+)
+def test_asb_token_is_the_id_without_its_size_spec(url: str | None, token: str | None) -> None:
+    from gflow_cli.api.transports.batchexecute import asb_token
+
+    assert asb_token(url) == token
+
+
+def _poster_record(media: str, token: str, created: int, status: int = 3) -> list[Any]:
+    rec = _record(status, done_urls=True)
+    rec[2] = media
+    rec[5][0][0] = created
+    rec[5][10] = f"https://lh3.googleusercontent.com/asb/{token}=s512"
+    return rec
+
+
+def test_the_record_whose_poster_shares_the_tile_token_is_found_1354() -> None:
+    from gflow_cli.api.transports.batchexecute import generation_record_by_poster
+
+    other = _poster_record("44444444-4444-4444-8444-444444444444", "ANqvOLD", 100)
+    ours = _poster_record(MEDIA, "ANqvNEW", 200)
+    found = generation_record_by_poster("Zzl0ze", [None, [[other], [ours]]], "ANqvNEW")
+    assert found is not None
+    rec, created = found
+    assert (rec.media_id, rec.is_done, created) == (MEDIA, True, 200)
+
+
+def test_no_record_with_the_token_is_none_1354() -> None:
+    from gflow_cli.api.transports.batchexecute import generation_record_by_poster
+
+    rec = _poster_record(MEDIA, "ANqvOLD", 100)
+    assert generation_record_by_poster("Zzl0ze", [None, [[rec]]], "ANqvNEW") is None

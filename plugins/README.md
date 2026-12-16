@@ -22,7 +22,7 @@ and the generator plus the `--check` gate is how that purpose is met here.
 ## Why only two skills
 
 `skills/` holds eighteen, and most of them drive *this repo's* development lifecycle — `release`,
-`check`, `pr-council-review`, `doc-review`, `issue-resolve`. Shipping those to a user who
+`check`, `pr-council-review`, `sonar`, `doc-review`, `issue-resolve`. Shipping those to a user who
 just wants to drive Google Flow is noise at best and misdirection at worst: an agent that reads
 `release/SKILL.md` will happily try to cut a release of someone else's project.
 

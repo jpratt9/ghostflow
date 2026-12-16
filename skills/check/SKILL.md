@@ -13,7 +13,7 @@ Run in order. Stop and report if a step fails after the fix pass.
 
 These steps mirror the CI `test` job in `.github/workflows/ci.yml` **in the same order**. Any command that CI runs as a *verify* (`--check`) is run here as a verify too — see step 4.
 
-**1. Repo hygiene + size gate + doc links + website-docs PII guard** (read-only — CI runs every one of them; a broken doc link or a private identifier in the published `website/docs/` mirror fails CI)
+**1. Repo hygiene + size gate + doc links + website-docs PII guard + commit trailers** (read-only — CI runs every one of them, the commit-trailer check in the secret-scan job on pull requests; a broken doc link or a private identifier in the published `website/docs/` mirror fails CI)
 
 ```bash
 PYTHONUTF8=1 uv run python scripts/ci/check_repo_hygiene.py
@@ -23,9 +23,10 @@ PYTHONUTF8=1 uv run python scripts/ci/check_website_docs_pii.py
 PYTHONUTF8=1 uv run python scripts/ci/generate_website_docs.py --check
 PYTHONUTF8=1 uv run python scripts/ci/check_council_memory.py
 PYTHONUTF8=1 uv run python scripts/ci/generate_plugin_skills.py --check
+PYTHONUTF8=1 uv run python scripts/ci/check_commit_trailers.py
 ```
 
-`generate_website_docs.py --check` fails on either half of the published-site contract:
+`generate_website_docs.py --check` fails on any part of the published-site contract:
 
 - `DRIFT:` — canonical `docs/` changed but the `website/docs/` mirror was not
   regenerated. Fix with `uv run python scripts/ci/generate_website_docs.py` and
@@ -33,6 +34,15 @@ PYTHONUTF8=1 uv run python scripts/ci/generate_plugin_skills.py --check
 - `NAV-ORPHAN:` — a page is published but no `nav:` entry in
   `website/mkdocs.yml` points at it, so it is live but unreachable. Add the
   entry under the right nav section.
+- `UNRESOLVED-LINK: <file>:<line>: <target>` — a published page holds a relative
+  link that resolves to no published file. Fix the link in the canonical doc and
+  regenerate; a link to an existing repository file is rewritten to GitHub. A
+  site-only page (`index.md`, `agents.md`, `installation.md`, `onboarding.md`)
+  has no canonical source: fix it in `website/docs/` and re-run `--check`.
+- `MISSING-DESCRIPTION:` / `DESCRIPTION-LENGTH:` / `DUPLICATE-DESCRIPTION:` — every
+  published page needs its own meta description of 120 to 160 characters: a
+  `DESCRIPTIONS` entry in the generator for a mirrored page, one
+  `description: "..."` front-matter line for a site-only page.
 
 **1b. Surface blast radius — MCP↔CLI parity and the other mirrors** (read-only; MANDATORY whenever the change touches a CLI command, option, flag help text, exit code, or user-facing error string)
 
@@ -84,8 +94,8 @@ its docstring; `docs/MCP.md` parameter prose. `tests/mcp/test_cli_parity.py`'s
 no test at all: `skills/gflow-cli/SKILL.md`, the `AGENTS.md` "Command surface" bullet,
 `README.md`, `docs/INDEX.md`.
 
-**D. Error and exit-code surface** — `errors.py` `_default_remediation` **and** the class
-docstring, `EXIT_CODE_MAP`, and the exit-code table in `docs/USAGE.md`. When a raise site is
+**D. Error and exit-code surface** — the class's `_default_remediation` **and** docstring
+(in `_errors/*.py`, exported from `errors.py`), `EXIT_CODE_MAP`, and the exit-code table in `docs/USAGE.md`. When a raise site is
 deleted, re-derive what the remaining sites are: a remediation string that still describes a
 removed case actively misleads.
 
@@ -128,7 +138,23 @@ uv run ruff check src tests
 uv run ruff format --check src tests
 ```
 
-These are byte-for-byte what CI runs (`ci.yml` "Lint" + "Format check"). If `--check` exits non-zero here, step 2's rewrites are **uncommitted** — stage them and re-run. **Never push while this is red:** the test job dies at the format step *before* pytest. A green `/gflow:check` that skips this verify is how PR #269 shipped a format failure past an 8-agent council.
+These are byte-for-byte what CI runs (`ci.yml` "Lint" + "Format check"). If `--check` exits non-zero here, step 2's rewrites are **uncommitted** — stage them and re-run. **Never push while this is red:** the test job dies at the format step *before* pytest, which also makes SonarCloud report `new_coverage=0%` (no coverage XML is produced). A green `/gflow:check` that skips this verify is how PR #269 shipped a format failure past an 8-agent council.
+
+**4c. Duplication proxy for the SonarCloud gate** (report only — offline approximation)
+
+SonarCloud's quality gate fails on `new_duplicated_lines_density > 3%`, and it only
+runs in CI — a copy-pasted option stack or body block sails through ruff/pyright/pytest
+and then reddens the branch analysis after merge (this killed the develop build in the
+v0.48.0 cycle). Approximate the CPD locally, zero new dependencies:
+
+```bash
+uvx pylint --disable=all --enable=duplicate-code --min-similarity-lines=10 src/gflow_cli
+```
+
+Any `duplicate-code` finding **inside code you are adding or touching** is a fix-now
+signal (extract a shared helper/decorator before pushing). Findings in untouched files
+are pre-existing — Sonar's gate measures *new* code only, so report them but do not
+block on them. This is a proxy, not the gate: SonarCloud in CI remains authoritative.
 
 **5. Type check** (report only — cannot auto-fix)
 
@@ -136,10 +162,10 @@ These are byte-for-byte what CI runs (`ci.yml` "Lint" + "Format check"). If `--c
 uv run pyright src
 ```
 
-**6. Tests + coverage** (report only)
+**6. Tests + coverage** (report only — 90% hard floor, **95% target**)
 
 ```bash
-uv run python -m pytest -q --cov=gflow_cli --cov-fail-under=80
+uv run python -m pytest -q --cov=gflow_cli --cov-fail-under=90
 ```
 
 ## Output

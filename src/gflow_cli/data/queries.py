@@ -17,8 +17,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from gflow_cli.data.image_usage import ImageEvent
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import DataStoreError
+from gflow_cli.services.image_ports import GEMINI_PROFILE
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -138,22 +140,33 @@ _LIST_IMAGES_SQL = """
         a.flow_project_id AS project_id,
         op.prompt         AS prompt,
         a.aspect_ratio    AS aspect,
-        a.model           AS model,
+        COALESCE(a.model, op.model) AS model,
         a.created_at      AS created_at,
         COALESCE(lfa.copy_count, 0) AS copy_count,
         lfa.latest_path   AS local_path
     FROM assets a
     LEFT JOIN (
-        SELECT oa2.asset_id, MAX(o2.prompt) AS prompt
+        SELECT oa2.asset_id, MAX(o2.prompt) AS prompt, MAX(o2.model) AS model
           FROM operation_assets oa2
           JOIN operations o2 ON o2.id = oa2.operation_id
          WHERE oa2.role = 'output'
          GROUP BY oa2.asset_id
     ) op ON op.asset_id = a.id
     LEFT JOIN (
-        SELECT asset_id, COUNT(*) AS copy_count, MAX(path) AS latest_path
-          FROM local_files
-         GROUP BY asset_id
+        SELECT
+            asset_id,
+            COUNT(*) AS copy_count,
+            (
+                SELECT lf2.path
+                FROM local_files lf2
+                WHERE lf2.asset_id = lf.asset_id
+                  AND lf2.superseded_at IS NULL
+                ORDER BY lf2.created_at DESC, lf2.id DESC
+                LIMIT 1
+            ) AS latest_path
+        FROM local_files lf
+        WHERE lf.superseded_at IS NULL
+        GROUP BY lf.asset_id
     ) lfa ON lfa.asset_id = a.id
     WHERE a.kind = 'image'
       AND (:profile IS NULL OR a.profile_name = :profile)
@@ -169,19 +182,19 @@ _LIST_IMAGES_ALL_COPIES_SQL = """
         a.flow_project_id AS project_id,
         op.prompt         AS prompt,
         a.aspect_ratio    AS aspect,
-        a.model           AS model,
+        COALESCE(a.model, op.model) AS model,
         a.created_at      AS created_at,
         1                 AS copy_count,
         lf.path           AS local_path
     FROM assets a
     LEFT JOIN (
-        SELECT oa2.asset_id, MAX(o2.prompt) AS prompt
+        SELECT oa2.asset_id, MAX(o2.prompt) AS prompt, MAX(o2.model) AS model
           FROM operation_assets oa2
           JOIN operations o2 ON o2.id = oa2.operation_id
          WHERE oa2.role = 'output'
          GROUP BY oa2.asset_id
     ) op ON op.asset_id = a.id
-    LEFT JOIN local_files lf ON lf.asset_id = a.id
+    LEFT JOIN local_files lf ON lf.asset_id = a.id AND lf.superseded_at IS NULL
     WHERE a.kind = 'image'
       AND (:profile IS NULL OR a.profile_name = :profile)
     ORDER BY a.created_at DESC
@@ -199,6 +212,23 @@ _ASSET_PROMPT_SQL = """
      ORDER BY o.started_at DESC
      LIMIT 1
 """
+
+_VIDEO_SOURCE_SQL = """
+    SELECT flow_workflow_id, aspect_ratio, model, duration_seconds
+      FROM assets
+     WHERE profile_name = :profile AND flow_media_id = :media_id AND kind = 'video'
+"""
+
+
+def get_video_source(*, db_path: Path, profile_name: str, media_id: str) -> dict[str, Any] | None:
+    """A catalogued video's workflow id, aspect, model and duration, or ``None``.
+
+    The direct upscale route reads these before any browser work (``choose_upscale_route``).
+    """
+    params = {"profile": profile_name, "media_id": media_id}
+    with _safe_db(db_path) as conn:
+        row = conn.execute(_VIDEO_SOURCE_SQL, params).fetchone()
+    return None if row is None else dict(row)
 
 
 def get_asset_prompt(*, db_path: Path, media_id: str) -> str | None:
@@ -311,9 +341,20 @@ _LIST_VIDEOS_SQL = """
          GROUP BY oa2.asset_id
     ) op ON op.asset_id = a.id
     LEFT JOIN (
-        SELECT asset_id, COUNT(*) AS copy_count, MAX(path) AS latest_path
-          FROM local_files
-         GROUP BY asset_id
+        SELECT
+            asset_id,
+            COUNT(*) AS copy_count,
+            (
+                SELECT lf2.path
+                FROM local_files lf2
+                WHERE lf2.asset_id = lf.asset_id
+                  AND lf2.superseded_at IS NULL
+                ORDER BY lf2.created_at DESC, lf2.id DESC
+                LIMIT 1
+            ) AS latest_path
+        FROM local_files lf
+        WHERE lf.superseded_at IS NULL
+        GROUP BY lf.asset_id
     ) lfa ON lfa.asset_id = a.id
     WHERE a.kind = 'video'
       AND (:profile IS NULL OR a.profile_name = :profile)
@@ -343,7 +384,7 @@ _LIST_VIDEOS_ALL_COPIES_SQL = """
          WHERE oa2.role = 'output'
          GROUP BY oa2.asset_id
     ) op ON op.asset_id = a.id
-    LEFT JOIN local_files lf ON lf.asset_id = a.id
+    LEFT JOIN local_files lf ON lf.asset_id = a.id AND lf.superseded_at IS NULL
     WHERE a.kind = 'video'
       AND (:profile IS NULL OR a.profile_name = :profile)
     ORDER BY a.created_at DESC
@@ -698,6 +739,59 @@ def usage_stats(*, db_path: Path, weeks: int) -> list[UsageRow]:
             status=str(row["status"]),
             month=str(row["month"]),
             n=int(row["n"]),
+        )
+        for row in rows
+    ]
+
+
+_IMAGE_EVENTS_SQL = """
+    SELECT profile, model, at, COUNT(DISTINCT asset_id) AS images
+      FROM (
+            SELECT o.id AS op_id,
+                   o.profile_name AS profile,
+                   -- t2i/i2i count under the requested model; a character slot under its own.
+                   CASE
+                       WHEN o.mode = 'character' THEN a.model
+                       ELSE o.model
+                   END AS model,
+                   CASE
+                       WHEN o.mode = 'character' THEN COALESCE(a.created_at, o.started_at)
+                       ELSE o.started_at
+                   END AS at,
+                   oa.asset_id AS asset_id
+              FROM operations o
+              JOIN operation_assets oa ON oa.operation_id = o.id AND oa.role = 'output'
+              JOIN assets a ON a.id = oa.asset_id
+             WHERE (
+                       o.mode IN ('t2i', 'i2i')
+                       OR (o.mode = 'character' AND o.status = 'succeeded')
+                   )
+               AND (:profile IS NULL OR o.profile_name = :profile)
+               -- Gemini API images use no Flow daily limit.
+               AND o.profile_name != :gemini
+           )
+     WHERE model IS NOT NULL
+     GROUP BY op_id, model, at
+"""
+
+
+def image_events(*, db_path: Path, profile: str | None) -> list[ImageEvent]:
+    """Every catalogued image generation; ``[]``, creating nothing, without a catalog file."""
+    if not db_path.exists():
+        return []
+    with DataStore.open_readonly(db_path) as store:
+        try:
+            params = {"profile": profile, "gemini": GEMINI_PROFILE}
+            rows = store.conn.execute(_IMAGE_EVENTS_SQL, params).fetchall()
+        except sqlite3.Error as exc:
+            msg = f"Catalog query failed: {exc}"
+            raise DataStoreError(msg) from exc
+    return [
+        ImageEvent(
+            profile=str(row["profile"]),
+            model=str(row["model"]),
+            at=_as_utc(datetime.fromisoformat(str(row["at"]))),
+            images=int(row["images"]),
         )
         for row in rows
     ]

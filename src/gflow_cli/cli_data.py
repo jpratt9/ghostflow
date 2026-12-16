@@ -4,9 +4,9 @@ import asyncio
 import dataclasses
 import functools
 import json
-import os
 import re
 import sys
+from copy import copy
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,8 +18,15 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-from gflow_cli import json_output, profile_store
-from gflow_cli._cli_helpers import run_with_handlers, safe_path_text
+from gflow_cli import json_output, paths, profile_store
+from gflow_cli._cli_helpers import (
+    OutputFormat,
+    out_file_option,
+    output_format_option,
+    run_with_handlers,
+    safe_path_text,
+    spends_credits,
+)
 from gflow_cli.api import routes
 from gflow_cli.config import LogLevel, get_settings
 from gflow_cli.data.queries import (
@@ -38,18 +45,45 @@ from gflow_cli.data.queries import (
 )
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
-from gflow_cli.errors import DataStoreError, SyncPartialError
+from gflow_cli.errors import (
+    AuthExpiredError,
+    DataStoreError,
+    GFlowError,
+    SyncPartialError,
+    WireFormatError,
+)
 from gflow_cli.observability import resolves_to_json
 
 # run_sync is bound in THIS module's namespace so tests can monkeypatch
 # ``gflow_cli.cli_data.run_sync`` (same pattern as ``cli_doctor.run_all``).
-from gflow_cli.services.catalog_sync import ensure_prompts_stored, run_sync
-from gflow_cli.services.media_recovery import download_media, resolve_asset
+from gflow_cli.services.catalog_sync import (
+    ensure_prompts_stored,
+    parse_project_contents,
+    run_sync,
+)
+from gflow_cli.services.image_usage import collect_image_usage
+from gflow_cli.services.media_recovery import (
+    _ROUTE_DATA_MEDIA as _ROUTE_DATA_MEDIA,
+)
+from gflow_cli.services.media_recovery import (
+    MediaCheck,
+    check_media,
+    download_media,
+    resolve_asset,
+)
+from gflow_cli.services.project_title_sync import (
+    CONTENTS_ROUTE,
+    MAX_TITLE_PAGES,
+    TitleSyncSummary,
+    read_project_contents_from_flow,
+    sync_titles_from_flow,
+)
+from gflow_cli.services.project_title_sync import (
+    ROUTE as TITLE_SYNC_ROUTE,
+)
+from gflow_cli.telemetry import CANONICAL_PATH_ATTR
 
 console = Console()
-
-# DataStoreError ``route`` tag for `gflow data media` lookups (dedupe S1192).
-_ROUTE_DATA_MEDIA = "data.media"
 
 __all__ = [
     "_db_path",
@@ -76,8 +110,8 @@ def _db_path() -> Path:
     (``AppData\\Local\\gflow-cli\\gflow-cli\\data.db`` vs the real
     ``AppData\\Local\\ffroliva\\gflow-cli\\gflow.db``).
     """
-    if env := os.environ.get("GFLOW_CLI_DB_PATH"):
-        return Path(env)
+    if env := paths.env_db_path():
+        return env
     return get_settings().resolved_db_path()
 
 
@@ -230,15 +264,32 @@ def _emit(
     as_json: bool,
     table_fn: Any,
     empty_msg: str,
+    output_format: str = OutputFormat.TABLE.value,
+    id_attr: str | None = None,
 ) -> None:
     if not rows:
-        if not as_json and sys.stdout.isatty():
+        if not as_json and output_format != OutputFormat.ID.value and sys.stdout.isatty():
             click.echo(empty_msg)
         return
-    if as_json or not sys.stdout.isatty():
+    if output_format == OutputFormat.ID.value:
+        if id_attr is not None:
+            for r in rows:
+                val = getattr(r, id_attr, None)
+                if val is not None:
+                    click.echo(val)
+        return
+    ctx = click.get_current_context(silent=True)
+    explicit_table = (
+        ctx is not None
+        and ctx.get_parameter_source("output_format") == click.core.ParameterSource.COMMANDLINE
+        and output_format == OutputFormat.TABLE.value
+    )
+    if as_json or output_format == OutputFormat.JSON.value:
         _emit_jsonl(rows)
-    else:
+    elif explicit_table or sys.stdout.isatty():
         table_fn(rows)
+    else:
+        _emit_jsonl(rows)
 
 
 def _guard(fn: Any) -> Any:
@@ -271,12 +322,7 @@ _OFFSET_OPT = click.option(
     show_default=True,
     help="Number of rows to skip (pagination).",
 )
-_JSON_OPT = click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Emit JSONL instead of a Rich table.",
-)
+_FORMAT_OPT = output_format_option(help="Output format (json|table|id).")
 
 
 @click.group()
@@ -284,6 +330,32 @@ def data() -> None:
     """Read and reconcile local gflow media history."""
 
 
+def _catalog_alias(command: click.Command, name: str, canonical: str) -> click.Command:
+    """Give an existing command its own name and help while sharing its callback."""
+    alias = copy(command)
+    alias.name = name
+    # Click temporarily appends its generated --help option to this list.
+    alias.params = command.params.copy()
+    alias.epilog = f"Alias for `gflow {canonical}`."
+    setattr(alias, CANONICAL_PATH_ATTR, canonical)
+    if isinstance(alias, click.Group):
+        alias.commands = {
+            child: _catalog_alias(cmd, child, f"{canonical} {child}")
+            for child, cmd in alias.commands.items()
+        }
+    return alias
+
+
+def register_catalog_aliases(root: click.Group) -> None:
+    generations = click.Group("generations", help="Aliases for the gflow data catalog commands.")
+    generations.add_command(_catalog_alias(list_group, "list", "data list"))
+    generations.add_command(_catalog_alias(media, "show", "data media"))
+    generations.add_command(_catalog_alias(prune_cmd, "purge", "data prune"))
+    root.add_command(generations)
+    root.add_command(_catalog_alias(download, "download", "data download"))
+
+
+@spends_credits(False)
 @data.command("media")
 @click.argument("media_id")
 @click.option(
@@ -291,7 +363,9 @@ def data() -> None:
     default=None,
     help="Scope the lookup to a specific profile. Default: search all profiles.",
 )
-def media(media_id: str, profile: str | None) -> None:
+@click.option("--check", is_flag=True, help="Read Flow's generation status without downloading.")
+@output_format_option(allow_id=False, help="Output format (json|table); JSON requires --check.")
+def media(media_id: str, profile: str | None, check: bool, as_json: bool) -> None:
     """Show local metadata for a media asset by its Flow media ID.
 
     Without ``--profile`` the lookup spans every profile in the catalog —
@@ -299,13 +373,30 @@ def media(media_id: str, profile: str | None) -> None:
     ``--profile NAME`` to disambiguate the rare case where the same Flow
     media ID exists under multiple profiles.
     """
+    if as_json and not check:
+        raise click.UsageError("--json requires --check")
     run_with_handlers(
-        lambda: _run_media(profile=profile, media_id=media_id),
+        lambda: _run_media(profile=profile, media_id=media_id, check=check, as_json=as_json),
         cli_command="data media",
+        as_json=as_json,
     )
 
 
-async def _run_media(*, profile: str | None, media_id: str) -> None:
+def _print_media_check(result: MediaCheck, *, as_json: bool) -> None:
+    if as_json:
+        click.echo(json.dumps(result.as_dict()))
+        return
+    table = Table(title="gflow data media check")
+    table.add_column("field")
+    table.add_column("value", overflow="fold")
+    for key, value in result.as_dict().items():
+        table.add_row(key, json.dumps(value) if isinstance(value, list) else str(value or ""))
+    console.print(table)
+
+
+async def _run_media(
+    *, profile: str | None, media_id: str, check: bool = False, as_json: bool = False
+) -> None:
     """Resolve ``media_id`` to its catalog row.
 
     When *profile* is given, the lookup is scoped to that profile (existing
@@ -316,6 +407,9 @@ async def _run_media(*, profile: str | None, media_id: str) -> None:
     """
     import asyncio
 
+    if check:
+        _print_media_check(await check_media(media_id=media_id, profile=profile), as_json=as_json)
+        return
     asset = await asyncio.to_thread(
         resolve_asset, media_id, profile=profile, route=_ROUTE_DATA_MEDIA
     )
@@ -335,6 +429,7 @@ async def _run_media(*, profile: str | None, media_id: str) -> None:
     console.print(table)
 
 
+@spends_credits(False)
 @data.command("download")
 @click.argument("media_id")
 @click.option(
@@ -349,8 +444,14 @@ async def _run_media(*, profile: str | None, media_id: str) -> None:
     default=None,
     help="Scope the lookup to a specific profile. Default: search all profiles.",
 )
-@click.option("--json", "as_json", is_flag=True, help="Emit a JSON summary instead of text.")
-def download(media_id: str, out_dir: Path | None, profile: str | None, as_json: bool) -> None:
+@output_format_option(help="Output format (json|table|id).")
+def download(
+    media_id: str,
+    out_dir: Path | None,
+    profile: str | None,
+    as_json: bool,
+    output_format: str = "table",
+) -> None:
     """Fetch an already-generated video from Flow by its media ID.
 
     For a generation that finished and was billed but whose download failed, which leaves
@@ -366,17 +467,32 @@ def download(media_id: str, out_dir: Path | None, profile: str | None, as_json: 
     immediately with exit 11 rather than opening a browser. See issue #877.
     """
     run_with_handlers(
-        lambda: _run_download(media_id=media_id, out_dir=out_dir, profile=profile, as_json=as_json),
+        lambda: _run_download(
+            media_id=media_id,
+            out_dir=out_dir,
+            profile=profile,
+            as_json=as_json,
+            output_format=output_format,
+        ),
         cli_command="data download",
         as_json=as_json,
+        output_format=output_format,
     )
 
 
 async def _run_download(
-    *, media_id: str, out_dir: Path | None, profile: str | None, as_json: bool
+    *,
+    media_id: str,
+    out_dir: Path | None,
+    profile: str | None,
+    as_json: bool,
+    output_format: str = "table",
 ) -> None:
     result = await download_media(media_id=media_id, profile=profile, out_dir=out_dir)
-    if as_json:
+    if output_format == OutputFormat.ID.value:
+        click.echo(result.media_id)
+        return
+    if as_json or output_format == OutputFormat.JSON.value:
         click.echo(
             json.dumps(
                 {
@@ -411,16 +527,30 @@ def list_group() -> None:
     """List entries from the catalog."""
 
 
+@spends_credits(False)
 @list_group.command(name="projects")
 @_PROFILE_OPT
 @_LIMIT_OPT
 @_OFFSET_OPT
-@_JSON_OPT
+@_FORMAT_OPT
 @_guard
-def list_projects_cmd(profile: str | None, limit: int, offset: int, as_json: bool) -> None:
+def list_projects_cmd(
+    profile: str | None,
+    limit: int,
+    offset: int,
+    as_json: bool,
+    output_format: str = "table",
+) -> None:
     """List projects newest-first."""
     rows = list_projects(db_path=_db_path(), profile=profile, limit=limit, offset=offset)
-    _emit(rows, as_json, _emit_projects_table, "No projects recorded.")
+    _emit(
+        rows,
+        as_json,
+        _emit_projects_table,
+        "No projects recorded.",
+        output_format=output_format,
+        id_attr="project_id",
+    )
 
 
 _ALL_COPIES_OPT = click.option(
@@ -431,11 +561,12 @@ _ALL_COPIES_OPT = click.option(
 )
 
 
+@spends_credits(False)
 @list_group.command(name="images")
 @_PROFILE_OPT
 @_LIMIT_OPT
 @_OFFSET_OPT
-@_JSON_OPT
+@_FORMAT_OPT
 @_ALL_COPIES_OPT
 @_guard
 def list_images_cmd(
@@ -444,6 +575,7 @@ def list_images_cmd(
     offset: int,
     as_json: bool,
     all_copies: bool,
+    output_format: str = "table",
 ) -> None:
     """List images newest-first.
 
@@ -457,14 +589,22 @@ def list_images_cmd(
         offset=offset,
         all_copies=all_copies,
     )
-    _emit(rows, as_json, _emit_images_table, "No images recorded.")
+    _emit(
+        rows,
+        as_json,
+        _emit_images_table,
+        "No images recorded.",
+        output_format=output_format,
+        id_attr="media_id",
+    )
 
 
+@spends_credits(False)
 @list_group.command(name="videos")
 @_PROFILE_OPT
 @_LIMIT_OPT
 @_OFFSET_OPT
-@_JSON_OPT
+@_FORMAT_OPT
 @_ALL_COPIES_OPT
 @_guard
 def list_videos_cmd(
@@ -473,6 +613,7 @@ def list_videos_cmd(
     offset: int,
     as_json: bool,
     all_copies: bool,
+    output_format: str = "table",
 ) -> None:
     """List videos newest-first.
 
@@ -486,16 +627,30 @@ def list_videos_cmd(
         offset=offset,
         all_copies=all_copies,
     )
-    _emit(rows, as_json, _emit_videos_table, "No videos recorded.")
+    _emit(
+        rows,
+        as_json,
+        _emit_videos_table,
+        "No videos recorded.",
+        output_format=output_format,
+        id_attr="media_id",
+    )
 
 
+@spends_credits(False)
 @list_group.command(name="errors")
 @_PROFILE_OPT
 @_LIMIT_OPT
 @_OFFSET_OPT
-@_JSON_OPT
+@_FORMAT_OPT
 @_guard
-def list_errors_cmd(profile: str | None, limit: int, offset: int, as_json: bool) -> None:
+def list_errors_cmd(
+    profile: str | None,
+    limit: int,
+    offset: int,
+    as_json: bool,
+    output_format: str = "table",
+) -> None:
     """List failed generation operations newest-first (#341).
 
     Shows when each failure happened, which command/mode/model it hit, and the
@@ -503,18 +658,38 @@ def list_errors_cmd(profile: str | None, limit: int, offset: int, as_json: bool)
     detail — the dataset for WAF-cadence and reliability analysis.
     """
     rows = list_errors(db_path=_db_path(), profile=profile, limit=limit, offset=offset)
-    _emit(rows, as_json, _emit_errors_table, "No failed operations recorded.")
+    _emit(
+        rows,
+        as_json,
+        _emit_errors_table,
+        "No failed operations recorded.",
+        output_format=output_format,
+        id_attr="error_type",
+    )
 
 
+@spends_credits(False)
 @list_group.command(name="profiles")
 @_LIMIT_OPT
 @_OFFSET_OPT
-@_JSON_OPT
+@_FORMAT_OPT
 @_guard
-def list_profiles_cmd(limit: int, offset: int, as_json: bool) -> None:
+def list_profiles_cmd(
+    limit: int,
+    offset: int,
+    as_json: bool,
+    output_format: str = "table",
+) -> None:
     """List catalog-known profiles (not auth-known)."""
     rows = list_profiles(db_path=_db_path(), limit=limit, offset=offset)
-    _emit(rows, as_json, _emit_profiles_table, "No profiles recorded.")
+    _emit(
+        rows,
+        as_json,
+        _emit_profiles_table,
+        "No profiles recorded.",
+        output_format=output_format,
+        id_attr="profile_name",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -628,6 +803,7 @@ def _emit_stats(payload: dict[str, Any], as_json: bool) -> None:
         click.echo("Usage counters are on.")
 
 
+@spends_credits(False)
 @data.command("stats")
 @click.option(
     "--weeks",
@@ -636,17 +812,46 @@ def _emit_stats(payload: dict[str, Any], as_json: bool) -> None:
     show_default=True,
     help="Number of weeks to summarize (1..53).",
 )
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Emit one JSON object instead of tables.",
-)
+@output_format_option(allow_id=False, help="Output format (json|table).")
 @_guard
-def stats_cmd(weeks: int, as_json: bool) -> None:
+def stats_cmd(weeks: int, as_json: bool, output_format: str = "table") -> None:
     """Summarize local usage from counters and catalog (#1164)."""
     payload = collect_usage_stats(weeks=weeks)
-    _emit_stats(payload, as_json)
+    _emit_stats(payload, as_json or output_format == OutputFormat.JSON.value)
+
+
+# ---------------------------------------------------------------------------
+# `gflow data usage`
+# ---------------------------------------------------------------------------
+
+
+def _emit_image_usage(windows: list[dict[str, Any]]) -> None:
+    if not windows:
+        click.echo("No images generated in a current 24-hour window.")
+        return
+    table = Table("Profile", "Model pool", "Images", "First use (local)", "Resets (local, est.)")
+    for w in windows:
+        local = [
+            datetime.fromisoformat(w[key]).astimezone().strftime("%Y-%m-%d %H:%M")
+            for key in ("first_use", "resets_at")
+        ]
+        table.add_row(escape(w["profile"]), escape(w["pool"]), str(w["images"]), *local)
+    Console().print(table)
+
+
+@spends_credits(False)
+@data.command("usage")
+@_PROFILE_OPT
+@output_format_option(allow_id=False, help="Output format (json|table).")
+@_guard
+def usage_cmd(profile: str | None, as_json: bool, output_format: str = "table") -> None:
+    """Count the images gflow generated per Flow daily limit, with the estimated reset."""
+    payload = collect_image_usage(profile)
+    if as_json or output_format == OutputFormat.JSON.value:
+        click.echo(json.dumps(payload))
+        return
+    _emit_image_usage(payload["windows"])
+    click.echo(payload["note"])
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +859,7 @@ def stats_cmd(weeks: int, as_json: bool) -> None:
 # ---------------------------------------------------------------------------
 
 
+@spends_credits(False)
 @data.command("prune")
 @click.option("--dry-run", is_flag=True, help="Report dead rows without deleting them.")
 @click.option("--profile", default=None, help="Limit scan to a specific profile.")
@@ -733,6 +939,7 @@ def errors_group() -> None:
     """Maintain the failed-operation history: export (archive) and prune (#345)."""
 
 
+@spends_credits(False)
 @errors_group.command(name="export")
 @_PROFILE_OPT
 @click.option(
@@ -742,16 +949,16 @@ def errors_group() -> None:
     metavar="AGE",
     help=f"Only export failures older than this. {_OLDER_THAN_HELP} Default: all.",
 )
-@click.option(
-    "-o",
-    "--output",
-    "output",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=None,
-    help="Write JSONL to this file. Default: stdout.",
-)
+@out_file_option("output", help="Write JSONL to this file. Default: stdout.")
+@output_format_option(has_out_file=True, allow_id=False)
 @_guard
-def errors_export_cmd(profile: str | None, older_than: str | None, output: Path | None) -> None:
+def errors_export_cmd(
+    profile: str | None,
+    older_than: str | None,
+    output: Path | None,
+    as_json: bool = False,
+    output_format: str = "json",
+) -> None:
     """Export failed operations as JSONL — archive history before pruning (#345).
 
     Unbounded (no --limit): dumps every failure newest-first. Pair with
@@ -768,6 +975,7 @@ def errors_export_cmd(profile: str | None, older_than: str | None, output: Path 
     click.echo(f"Exported {len(rows)} failed operation(s) to {output}.")
 
 
+@spends_credits(False)
 @errors_group.command(name="prune")
 @_PROFILE_OPT
 @click.option(
@@ -784,7 +992,8 @@ def errors_prune_cmd(profile: str | None, older_than: str, dry_run: bool) -> Non
 
     No automatic/background pruning: deletion is always a deliberate operator
     action. Archive first with ``gflow data errors export`` if you need the
-    history for offline analysis. ``--older-than`` is required.
+    history for offline analysis. ``--older-than`` is required. A failed Gemini API
+    operation that saved an image is kept.
     """
     delta = _parse_older_than(older_than)
     with DataStore.open(_db_path()) as store:
@@ -859,7 +1068,7 @@ class _ThreadSafeListingClient:
             from gflow_cli.api.client import FlowApiClient
 
             profile_dir = _make_provider_dir(self._profile_name)
-            client = FlowApiClient(profile_dir=profile_dir, headless=get_settings().headless)
+            client = FlowApiClient(profile_dir=profile_dir)
             await client.__aenter__()
             self._client = client
         return self._client
@@ -877,6 +1086,25 @@ class _ThreadSafeListingClient:
         if self._client is not None:
             client, self._client = self._client, None
             await client.__aexit__(None, None, None)
+
+
+class _WireListingClient:
+    """``run_sync``'s client on flow.google.com: each project's ``Zzl0ze`` frame, read directly
+    with no browser (#1815) and marshalled onto the loop like :class:`_ThreadSafeListingClient`.
+    """
+
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, profile_dir: Path, *, wire_reads: bool
+    ) -> None:
+        self._loop = loop
+        self._profile_dir = profile_dir
+        self._wire_reads = wire_reads
+
+    def fetch_project_listing(self, project_id: str) -> Any:
+        read = read_project_contents_from_flow(
+            self._profile_dir, project_id, wire_reads=self._wire_reads
+        )
+        return asyncio.run_coroutine_threadsafe(read, self._loop).result(timeout=60.0)
 
 
 def _echo_progress(event: str) -> None:
@@ -912,6 +1140,144 @@ def _sync_payload(summary: Any, *, dry_run: bool) -> dict[str, Any]:
     }
 
 
+def _serves_flow_google_com(settings: Any, profile_name: str) -> bool:
+    """Route on the host Flow served (#1799), never on a property of the account.
+
+    ``GFLOW_CLI_FLOW_HOST`` decides when it names a host; under ``auto`` the profile's last
+    observed host does. With no observation the labs sync runs, exactly as before.
+    """
+    if settings.flow_host != "auto":
+        return bool(settings.flow_host == "flow.google.com")
+    observed = profile_store.observed_host_for(profile_name)
+    return observed is not None and observed.host == "flow.google.com"
+
+
+def _title_sync_warnings(summary: TitleSyncSummary) -> list[str]:
+    if not summary.truncated:
+        return []
+    return [
+        f"Flow's project listing was cut short (the {MAX_TITLE_PAGES}-page cap or a repeated "
+        "page token); projects past that point were not synced."
+    ]
+
+
+async def _run_title_sync(
+    *,
+    settings: Any,
+    profile_name: str,
+    project_ids: tuple[str, ...],
+    limit: int | None,
+    since: datetime | None,
+    max_projects: int,
+    dry_run: bool,
+    as_json: bool,
+) -> None:
+    """flow.google.com: project titles from ``UpteDb`` (#1799), then media captions and
+    presence from each nameless project's ``Zzl0ze`` (#1815), both read with no browser."""
+    from gflow_cli._cli_helpers import _make_provider_dir
+
+    profile_dir = _make_provider_dir(profile_name)
+    progress = None if as_json or _logs_narrate_progress() else _echo_progress
+    with DataStore.open(_db_path()) as store:
+        titles = await sync_titles_from_flow(  # module-global lookup: tests monkeypatch it
+            profile_dir,
+            DataRepository(store),
+            profile_name,
+            wire_reads=settings.wire_reads,
+            project_ids=project_ids or None,
+            dry_run=dry_run,
+            on_progress=progress,
+        )
+    warnings = _title_sync_warnings(summary=titles)
+    prefix = "Sync titles (dry-run)" if dry_run else "Sync titles"
+    if not as_json:
+        for warning in warnings:
+            click.echo(f"Warning: {warning}", err=True)
+        click.echo(
+            f"{prefix}: {titles.projects_listed} project(s) listed in {titles.pages} page(s), "
+            f"{titles.titles_written} title(s) written."
+        )
+    adapter = _WireListingClient(
+        asyncio.get_running_loop(), profile_dir, wire_reads=settings.wire_reads
+    )
+    title_report = {
+        "mode": "titles_and_media",
+        "route": TITLE_SYNC_ROUTE,
+        "media_route": CONTENTS_ROUTE,
+        "projects_listed": titles.projects_listed,
+        "pages": titles.pages,
+        "titles_written": titles.titles_written,
+        "truncated": titles.truncated,
+    }
+    db_path = _db_path()
+
+    def _media_worker() -> Any:
+        with DataStore.open(db_path) as store:  # opened in the worker thread (#543)
+            return run_sync(  # module-global lookup — tests monkeypatch cli_data.run_sync
+                adapter,
+                DataRepository(store),
+                settings,
+                profile_name=profile_name,
+                dry_run=dry_run,
+                max_projects=max_projects,
+                limit=limit,
+                since=since,
+                project_ids=project_ids or None,
+                on_progress=progress,
+                parse_listing=parse_project_contents,
+            )
+
+    try:
+        media = await asyncio.to_thread(_media_worker)
+    except GFlowError as exc:
+        partial = getattr(exc, "summary", None)
+        if partial is not None and not as_json:
+            _echo_sync_summary(partial, dry_run=dry_run)
+        # The titles (and any earlier projects) are already written: say so in the error.
+        exc.sync_report = {  # type: ignore[attr-defined]
+            **title_report,
+            **(_served_media_counts(partial) if partial is not None else {}),
+        }
+        raise
+    warnings += _media_sync_warnings(media)
+    if as_json:
+        json_output.emit(
+            {
+                **_sync_payload(media, dry_run=dry_run),
+                **_served_media_counts(media),
+                **title_report,
+                "warnings": warnings,
+            }
+        )
+        return
+    for warning in _media_sync_warnings(media):
+        click.echo(f"Warning: {warning}", err=True)
+    _echo_sync_summary(media, dry_run=dry_run)
+
+
+def _served_media_counts(summary: Any) -> dict[str, Any]:
+    counts = _sync_payload(summary, dry_run=False)
+    del counts["status"], counts["dry_run"]
+    counts["projects_gone"] = getattr(summary, "projects_gone", 0)
+    counts["incomplete_projects"] = getattr(summary, "incomplete_projects", 0)
+    return counts
+
+
+def _media_sync_warnings(summary: Any) -> list[str]:
+    warnings: list[str] = []
+    if gone := getattr(summary, "projects_gone", 0):
+        warnings.append(
+            f"{gone} project(s) were deleted in Flow and were skipped; their catalog rows are "
+            "left as they are."
+        )
+    if incomplete := getattr(summary, "incomplete_projects", 0):
+        warnings.append(
+            f"{incomplete} project(s) returned a listing gflow cannot prove complete; their "
+            "captions were written but no ghost marks were set."
+        )
+    return warnings
+
+
 async def _run_data_sync(
     *,
     profile: str | None,
@@ -927,6 +1293,18 @@ async def _run_data_sync(
     # client construction (exit 11, remediation names the env var).
     ensure_prompts_stored(settings)
     profile_name = _sync_profile_name(profile)
+    if _serves_flow_google_com(settings, profile_name):
+        await _run_title_sync(
+            settings=settings,
+            profile_name=profile_name,
+            project_ids=project_ids,
+            limit=limit,
+            since=since,
+            max_projects=max_projects,
+            dry_run=dry_run,
+            as_json=as_json,
+        )
+        return
     adapter = _ThreadSafeListingClient(asyncio.get_running_loop(), profile_name)
     on_progress = None if _logs_narrate_progress() else _echo_progress
     db_path = _db_path()
@@ -953,6 +1331,19 @@ async def _run_data_sync(
     try:
         try:
             summary = await asyncio.to_thread(_sync_worker)
+        except (WireFormatError, AuthExpiredError) as exc:
+            # No host observed yet: the account may be served flow.google.com. The host hint
+            # goes first so an agent records the host instead of looping on re-login.
+            if (
+                settings.flow_host == "auto"
+                and profile_store.observed_host_for(profile_name) is None
+            ):
+                exc.remediation_hint = (
+                    "If Flow now serves this account on flow.google.com, run "
+                    f"`gflow credits user --profile {profile_name}` once to record the host, "
+                    f"then sync again. Otherwise: {exc.remediation_hint}"
+                )
+            raise
         except SyncPartialError as exc:
             # Show what DID land before the standard handler exits 34
             # (text mode only — --json emits exactly one error document).
@@ -968,43 +1359,59 @@ async def _run_data_sync(
         _echo_sync_summary(summary, dry_run=dry_run)
 
 
+@spends_credits(False)
 @data.command("sync")
 @click.option(
     "--names",
     is_flag=True,
     required=True,
-    help="Sync display names + presence (the only sync mode; explicit by design).",
+    help=(
+        "Sync display names + presence; on flow.google.com, project titles too "
+        "(the only sync mode; explicit by design)."
+    ),
 )
 @click.option(
     "--project",
     "project_ids",
     multiple=True,
-    help="Limit the sweep to specific Flow project id(s). Repeatable.",
+    help=(
+        "Limit the sweep to specific Flow project id(s); on flow.google.com, also the "
+        "projects whose titles are written. Repeatable."
+    ),
 )
 @click.option(
     "--limit",
     type=click.IntRange(1),
     default=None,
-    help="Visit at most N nameless projects (newest first).",
+    help="Visit at most N nameless projects (newest first). On flow.google.com it bounds the "
+    "caption sweep, not the title sync.",
 )
 @click.option(
     "--since",
     type=click.DateTime(),
     default=None,
-    help="Only consider rows created at/after this time (e.g. 2026-08-01 or 2026-08-01T12:00:00).",
+    help=(
+        "Only consider rows created at/after this time (e.g. 2026-08-01 or "
+        "2026-08-01T12:00:00). On flow.google.com it scopes the caption sweep, not the "
+        "title sync."
+    ),
 )
 @click.option(
     "--all",
     "sweep_all",
     is_flag=True,
-    help="Explicit full sweep of all nameless projects (this is also the default scope).",
+    help=(
+        "Explicit full sweep of all nameless projects (this is also the default scope). "
+        "On flow.google.com the title sync always reads every project."
+    ),
 )
 @click.option(
     "--max-projects",
     type=click.IntRange(1),
     default=50,
     show_default=True,
-    help="Hard cap on projects visited per run.",
+    help="Hard cap on projects visited per run. On flow.google.com it caps the caption "
+    "sweep, not the title sync.",
 )
 @click.option(
     "--dry-run",
@@ -1014,7 +1421,7 @@ async def _run_data_sync(
         "Without it, sync WRITES by default."
     ),
 )
-@click.option("--json", "as_json", is_flag=True, help="Emit a JSON summary instead of text.")
+@output_format_option(allow_id=False, help="Output format (json|table).")
 @click.option("--profile", default=None, help="Profile whose catalog rows to sync.")
 def sync_cmd(
     names: bool,
@@ -1026,6 +1433,7 @@ def sync_cmd(
     dry_run: bool,
     as_json: bool,
     profile: str | None,
+    output_format: str = "table",
 ) -> None:
     """Reconcile nameless catalog rows against remote Flow project listings.
 
@@ -1035,8 +1443,14 @@ def sync_cmd(
     complete. Writes by default; pass --dry-run to preview.
 
     Exits 34 when some projects fail (re-run continues where it left off).
+
+    On flow.google.com (GFLOW_CLI_FLOW_HOST=flow.google.com, or auto when the
+    profile's last observed host is flow.google.com) it first syncs project
+    titles from Flow's own project listing, then display names and presence
+    from each project's own listing, both with no browser.
     """
     del names, sweep_all  # required scope flag / explicit-default marker only
+    is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
         lambda: _run_data_sync(
             profile=profile,
@@ -1045,8 +1459,8 @@ def sync_cmd(
             since=since,
             max_projects=max_projects,
             dry_run=dry_run,
-            as_json=as_json,
+            as_json=is_json,
         ),
         cli_command="data sync",
-        as_json=as_json,
+        as_json=is_json,
     )

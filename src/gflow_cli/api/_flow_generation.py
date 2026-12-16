@@ -9,43 +9,53 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import replace as _dataclass_replace
+from datetime import date
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import structlog
 
+from gflow_cli import telemetry
 from gflow_cli.api import routes
 from gflow_cli.api._engine import (
     mint_evaluate_kwargs,
+    retryable_engine_errors,
 )
-from gflow_cli.api._retry import MAX_ATTEMPTS, post_with_retry
 from gflow_cli.api.dto import (
     CreditsInfo,
     GeneratedImage,
     GenerationCheckpoint,
     GenerationCheckpointObserver,
 )
+from gflow_cli.api.image import IMAGES_MISSING_HINT, MODEL_LABELS
+from gflow_cli.api.model_catalog import warn_if_retiring
 from gflow_cli.api.recaptcha import TokenMinter
 from gflow_cli.api.transports._common import (
     raise_if_migrated,
 )
 from gflow_cli.api.transports.base import (
     VideoCapableTransport,
+    VideoEditCapableTransport,
 )
 from gflow_cli.api.video import (
+    VideoResult,
     VideoStatus,
     parse_video_status,
 )
 from gflow_cli.errors import (
     CONTENT_SAFETY_REASONS,
     ContentPolicyError,
-    FlowApiError,  # re-exported via gflow_cli.api.__init__
+    FlowApiError,
     FlowHostMigratedError,
+    ModelQuotaReachedError,
     NetworkError,
     TransportTimeoutError,
     WireFormatError,
 )
 from gflow_cli.paths import adjust_key_extension, looks_like_video
+from gflow_cli.profile_store import PROFILE_DIR_PREFIX
+from gflow_cli.services.image_usage import quota_reset_estimate
+from gflow_cli.services.model_catalog import resolve_local_catalog
 from gflow_cli.storage import AnyPath, storage_path, write_asset_async
 
 if TYPE_CHECKING:
@@ -54,13 +64,19 @@ if TYPE_CHECKING:
 
     from _typeshed import DataclassInstance
 
+    from gflow_cli.api._flow_retry import DirectImages, RetryHost
     from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports.base import FlowTransportStrategy
+    from gflow_cli.api.transports.direct_http import DirectHttpTransport
     from gflow_cli.api.video import (
+        EditVideoRequest,
         GenerateVideoRequest,
-        VideoResult,
         VideoStarted,
         VideoStartedCallback,
     )
+
+
+from gflow_cli.api._flow_retry import run_with_retry
 from gflow_cli.api._flow_session import (
     JsonObject,
     _make_instance,  # pyright: ignore[reportPrivateUsage]
@@ -68,14 +84,22 @@ from gflow_cli.api._flow_session import (
     _storage_key_from_path,  # pyright: ignore[reportPrivateUsage]
 )
 from gflow_cli.api._flow_workspace import _MIGRATED_FLOW_HOST, WorkspaceSurface  # pyright: ignore[reportPrivateUsage]
+from gflow_cli.api.submit_policy import BrowserVisibility, VisibilitySetting
 
 logger = structlog.get_logger(__name__)
+
+
+def _today() -> date:
+    """The local calendar day; tests patch it (#1375)."""
+    return date.today()
+
 
 # Floor for the outbound video status poll. The cheapest extend model takes ~110s,
 # so a short interval buys nothing and spends requests against a WAF-scored host.
 _MIN_VIDEO_POLL_INTERVAL_S = 5.0
 
 _DataclassT = TypeVar("_DataclassT", bound="DataclassInstance")
+_ObservedT = TypeVar("_ObservedT")
 
 
 def _dc_replace(obj: _DataclassT, /, **changes: Any) -> _DataclassT:
@@ -97,6 +121,83 @@ _MIGRATION_RECHECK_BUDGET_S = 1.5
 _MIGRATION_RECHECK_POLL_S = 0.25
 
 
+def _note_submit_attempted(
+    on_checkpoint: GenerationCheckpointObserver | None, *, through_retry: bool
+) -> None:
+    """Write ``submit_attempted``, unless the retry loop will write it itself."""
+    if on_checkpoint is not None and not through_retry:
+        # The retry loop writes it itself, before each send and before the UI fallback.
+        on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
+
+
+async def _submit_images(
+    surface: GenerationSurface,
+    *,
+    project_id: str,
+    request: GenerateImageRequest,
+    on_checkpoint: GenerationCheckpointObserver | None,
+    name_resolver: Callable[[str], str | None] | None,
+) -> list[GeneratedImage]:
+    """Send the image request, naming the refused model when Flow reports its quota (#1999)."""
+
+    try:
+        # A class-level lookup: a mock transport answers every instance attribute.
+        if hasattr(type(surface.transport), "generate_images_ui"):
+            return await surface._images_through_retry(  # pyright: ignore[reportPrivateUsage]
+                project_id=project_id,
+                request=request,
+                on_checkpoint=on_checkpoint,
+                name_resolver=name_resolver,
+            )
+        if on_checkpoint is not None:
+            on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
+        # Passed only when set: duck-typed transports that predate #546 keep working.
+        resolver_kw: dict[str, Any] = (
+            {} if name_resolver is None else {"name_resolver": name_resolver}
+        )
+        images = await cast("FlowTransportStrategy", surface.transport).generate_images(
+            project_id=project_id,
+            request=request,
+            **resolver_kw,
+        )
+        return [surface._observed(i, retried=False) for i in images]  # pyright: ignore[reportPrivateUsage]
+    except ModelQuotaReachedError as exc:
+        exc.with_model(MODEL_LABELS.get(request.model, request.model.value))
+        profile = surface.profile_dir.name.removeprefix(PROFILE_DIR_PREFIX)
+        exc.resets_at = await asyncio.to_thread(
+            quota_reset_estimate,
+            profile,
+            request.model.value,
+            surface.settings.resolved_db_path(),
+        )
+        raise
+
+
+def _relay_remote_started(
+    on_started: VideoStartedCallback | None,
+    on_checkpoint: GenerationCheckpointObserver | None,
+) -> VideoStartedCallback | None:
+    """``on_started``, preceded by a ``remote_started`` checkpoint when there is an observer."""
+    if on_checkpoint is None:
+        return on_started
+    observer: GenerationCheckpointObserver = on_checkpoint
+
+    def _relay(started: VideoStarted) -> Awaitable[None] | None:
+        observer(
+            GenerationCheckpoint(
+                phase="remote_started",
+                operation_id=started.flow_operation_id,
+                media_ids=(started.media_id,),
+            ),
+        )
+        return on_started(started) if on_started is not None else None
+
+    return _relay
+
+
+_LH3_HOST = "lh3.googleusercontent.com"
+
+
 def _strip_query(url: str) -> str:
     """Return ``url`` with its query string and fragment removed.
 
@@ -107,7 +208,9 @@ def _strip_query(url: str) -> str:
     exception. See docs/SECURITY.md ("No cookies, no tokens, no API keys").
     """
     parts = urlsplit(url)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    # An ``/asb/<token>`` path is itself the capability to fetch the image: keep it out too.
+    path = "/asb/<redacted>" if parts.path.startswith("/asb/") else parts.path
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
 def _validate_fife_url(url: str) -> None:
@@ -133,8 +236,14 @@ def _validate_fife_url(url: str) -> None:
         raise ValueError(msg)
     host = parts.hostname or ""
     # flow.google.com: agent-only image tiles serve from an opaque /asb/ URL there (2026-10-04).
+    # Since 2026-12-10 some accounts get the image on an iFxMud status reply as
+    # ``lh3.googleusercontent.com/asb/<token>`` (#1954): that one host, that one path only.
+    lh3_asb = host == _LH3_HOST and parts.path.startswith("/asb/")
     if not (
-        host == "flow-content.google" or host.endswith(".google") or host == _MIGRATED_FLOW_HOST
+        host == "flow-content.google"
+        or host.endswith(".google")
+        or host == _MIGRATED_FLOW_HOST
+        or lh3_asb
     ):
         msg = f"Refusing download from unexpected host: {host!r}"
         raise ValueError(msg)
@@ -160,6 +269,47 @@ def _validate_fife_final_url(url: str) -> None:
         raise ValueError(msg) from None
 
 
+def _keep_headless_fallback(
+    setting: VisibilitySetting | str, launched: BrowserVisibility, measured: bool
+) -> VisibilitySetting:
+    """The setting the retry loop applies to a UI fallback.
+
+    A run launched headless under ``auto`` for a measured headless UI surface (#1554) keeps
+    that headless browser when its direct attempt falls back to the UI; anything else keeps
+    the setting, so ``auto`` still falls back headed.
+    """
+    resolved = VisibilitySetting(setting)
+    if resolved is VisibilitySetting.AUTO and launched is BrowserVisibility.HEADLESS and measured:
+        return VisibilitySetting.HEADLESS
+    return resolved
+
+
+def image_fallback_setting(
+    setting: VisibilitySetting | str,
+    launched: BrowserVisibility,
+    request: GenerateImageRequest,
+) -> VisibilitySetting:
+    """:func:`_keep_headless_fallback` for the local-reference image surface."""
+    from gflow_cli.api.transports.direct_http import _route as direct_route  # noqa: PLC0415
+
+    return _keep_headless_fallback(setting, launched, direct_route.local_file_refs_only(request))
+
+
+def video_fallback_setting(
+    setting: VisibilitySetting | str,
+    launched: BrowserVisibility,
+    request: GenerateVideoRequest,
+    *,
+    measured_run: bool = False,
+) -> VisibilitySetting:
+    """:func:`_keep_headless_fallback` for the measured headless video surfaces: the
+    request's own, or a run its caller launched as one (``measured_run``, a plain movie)."""
+    from gflow_cli.api.transports.direct_http import _route as direct_route  # noqa: PLC0415
+
+    measured = measured_run or direct_route.headless_video_surface(request) is not None
+    return _keep_headless_fallback(setting, launched, measured)
+
+
 class GenerationSurface(WorkspaceSurface):
     """Generation surface: images and videos, the reCAPTCHA mint, status polling, downloads,
     credits.
@@ -173,19 +323,28 @@ class GenerationSurface(WorkspaceSurface):
         2026-10-22, and the app on flow.google.com sends no Bearer to aisandbox-pa.
         """
         from gflow_cli.api.transports import migrated_composer  # noqa: PLC0415
+        from gflow_cli.api.transports._common import record_observed_host  # noqa: PLC0415
 
         page = await self._checkout_page()
         try:
-            return await migrated_composer.read_credits(page)
+            info = await migrated_composer.read_credits(page)
+            record_observed_host(self.profile_dir, getattr(page, "url", None))
+            return info
         finally:
             self._checkin_page(page)
 
-    async def download(self, name_or_url: str, out_path: Path) -> Path:
+    async def download(
+        self, name_or_url: str, out_path: Path, *, check_final_host: bool = False
+    ) -> Path:
         """Download an asset (image or video) to `out_path`. Returns out_path.
 
         Retries 5xx (transient CDN hiccups) via the tenacity layer. 429 from
         Google's CDN on signed URLs is rare-to-impossible in practice but the
         retry predicate handles it uniformly if it ever happens.
+
+        ``check_final_host`` refuses a response whose redirects ended off Google's
+        download hosts (SSRF guard, as in :meth:`download_image`), for a URL taken
+        from a server reply.
         """
         url = (
             name_or_url
@@ -203,6 +362,8 @@ class GenerationSurface(WorkspaceSurface):
                 self._checkin_page(page)
 
         resp = await self._run_with_retry(attempt, route=route)
+        if check_final_host:
+            _validate_fife_final_url(str(resp.url))
         # Strip query string before logging — signed CDN URLs carry
         # bearer-style tokens (Signature=, Expires=) that must not
         # leak via str(exc) or log lines. See docs/SECURITY.md.
@@ -508,6 +669,10 @@ class GenerationSurface(WorkspaceSurface):
             raise RuntimeError(
                 msg,
             )
+        # Flow's date, so it is read on Flow's path: another provider never comes through here.
+        warn_if_retiring(
+            req.model, today=_today(), resolution=resolve_local_catalog(self.profile_dir)
+        )
         page_owned_fn = getattr(self.transport, "uses_page_owned_image_recaptcha", None)
         page_owned = callable(page_owned_fn) and bool(page_owned_fn())
         if page_owned:
@@ -521,29 +686,53 @@ class GenerationSurface(WorkspaceSurface):
         else:
             token = await self._mint_recaptcha_token(recaptcha_action)
             req_with_token = _dc_replace(req, recaptcha_token=token)
-        if on_checkpoint is not None:
-            on_checkpoint(GenerationCheckpoint(phase="submit_attempted"))
-        # Kwarg passed only when set: keeps duck-typed fakes/transports that
-        # predate #546 working, while the Protocol documents the seam.
-        resolver_kw: dict[str, Any] = (
-            {} if name_resolver is None else {"name_resolver": name_resolver}
-        )
-        images: list[GeneratedImage] = []
-        # #1010: a page-owned call IS the billed click, and an error after it does not
-        # mean nothing was made, so retrying it re-submits (one run left 2 images).
-        async for retrying in post_with_retry(max_attempts=1 if page_owned else MAX_ATTEMPTS):
-            with retrying:
-                images = await self.transport.generate_images(
-                    project_id=project_id,
-                    request=req_with_token,
-                    **resolver_kw,
-                )
+        # Sent once on every transport. #1010: a page-owned call IS the billed click, and
+        # an error after it does not mean nothing was made (one retry left 2 images).
+        # #1275: an HTTP transport sends a single-use token, so a resend is refused or
+        # spends the image quota twice. The one exception is a direct submit Flow refused
+        # as not billed: the retry loop sends it once more from a fresh browser.
+        try:
+            images = await _submit_images(
+                self,
+                project_id=project_id,
+                request=req_with_token,
+                on_checkpoint=on_checkpoint,
+                name_resolver=name_resolver,
+            )
+        except (NetworkError, TransportTimeoutError, *retryable_engine_errors()) as exc:
+            if page_owned:
+                raise
+            # First line only: keeps the cause (`net::ERR_...`, the HTTP status) without
+            # Playwright's call log.
+            cause = (str(exc).strip().splitlines() or [""])[0][:160]
+            raise NetworkError(
+                detail=f"{type(exc).__name__} on an image submit ({cause}); not resent",
+                instance=_make_instance(),
+                route=routes.batch_generate_images_url(project_id),
+                next_action="reconcile",
+                remediation_hint=(
+                    "Flow may have accepted this image request before the error, so gflow "
+                    "did not resend it. Check the project in Flow for the new image before "
+                    "running the command again."
+                ),
+            ) from exc
         if not images:
             raise ContentPolicyError(
                 detail="empty media[]",
                 instance=_make_instance(),
                 route=routes.batch_generate_images_url(project_id),
             )
+        if len(images) < req.count:
+            # #1489: these exist and may be billed, so the run keeps them instead of failing.
+            logger.warning(
+                "client.images_missing",
+                requested=req.count,
+                returned=len(images),
+                hint=IMAGES_MISSING_HINT,
+            )
+        # getattr: a caller-owned transport may return image objects without the field.
+        direct = any(getattr(img, "transport", None) == "direct_http" for img in images)
+        telemetry.note_transport("direct" if direct else "ui")
         if on_checkpoint is not None:
             on_checkpoint(
                 GenerationCheckpoint(
@@ -553,6 +742,42 @@ class GenerationSurface(WorkspaceSurface):
                 ),
             )
         return images
+
+    async def _images_through_retry(
+        self,
+        *,
+        project_id: str,
+        request: GenerateImageRequest,
+        on_checkpoint: GenerationCheckpointObserver | None,
+        name_resolver: Callable[[str], str | None] | None,
+    ) -> list[GeneratedImage]:
+        """A direct-capable transport, through the refusal retry loop (Task 13)."""
+
+        from gflow_cli.api.transports.direct_http import _route as direct_route  # noqa: PLC0415
+
+        def transport() -> DirectImages:
+            return cast("DirectImages", self.transport)  # re-read: a relaunch replaces it
+
+        return await run_with_retry(
+            cast("RetryHost", self),
+            direct=lambda before: transport().generate_images(
+                project_id=project_id,
+                request=request,
+                name_resolver=name_resolver,
+                on_before_submit=before,
+            ),
+            ui=lambda: transport().generate_images_ui(
+                project_id=project_id, request=request, name_resolver=name_resolver
+            ),
+            setting=image_fallback_setting(
+                self.settings.browser_visibility, cast("RetryHost", self).visibility, request
+            ),
+            on_checkpoint=on_checkpoint,
+            observe=lambda images, retried: [self._observed(i, retried) for i in images],
+            no_ui_fallback=(
+                direct_route.direct_only_refusal if direct_route.direct_only(request) else None
+            ),
+        )
 
     async def _drive_image_generation(
         self,
@@ -611,8 +836,8 @@ class GenerationSurface(WorkspaceSurface):
     ) -> GeneratedImage:
         """Single-shot Imagen/Narwhal image generation.
 
-        Spec C2: retry+mint live in the per-method closure inside
-        :meth:`_drive_image_generation` — fresh token on each attempt.
+        Spec C2: the mint lives in :meth:`_drive_image_generation`. The submit is sent
+        once on every transport (#1010, #1275): its reCAPTCHA token is single-use.
         Multi-image fan-out is the caller's responsibility
         (see ``generate_images_batch``); this method always returns the FIRST
         media item.
@@ -729,6 +954,13 @@ class GenerationSurface(WorkspaceSurface):
                 msg,
             )
 
+        if req.model is not None:
+            # #1375: every video route passes here, so this is the one place a model Flow is
+            # retiring gets its warning. It never refuses: Flow's menu decides (exit 11).
+            warn_if_retiring(
+                req.model, today=_today(), resolution=resolve_local_catalog(self.profile_dir)
+            )
+
         if project_id is None:
             # #864: as generate_image does. Leaving it to the transport meant the labs
             # gallery's "new project" click, which cannot reach flow.google.com's
@@ -738,22 +970,10 @@ class GenerationSurface(WorkspaceSurface):
             except Exception as e:
                 await self._raise_with_incident(e, phase="video_generation")
 
-        wrapped_on_started = on_started
-        if on_checkpoint is not None:
-            observer: GenerationCheckpointObserver = on_checkpoint
-            observer(GenerationCheckpoint(phase="submit_attempted"))
-
-            def _relay(started: VideoStarted) -> Awaitable[None] | None:
-                observer(
-                    GenerationCheckpoint(
-                        phase="remote_started",
-                        operation_id=started.flow_operation_id,
-                        media_ids=(started.media_id,),
-                    ),
-                )
-                return on_started(started) if on_started is not None else None
-
-            wrapped_on_started = _relay
+        # A class-level lookup, as for images: a mock transport answers every attribute.
+        through_retry = hasattr(type(self.transport), "generate_video_ui")
+        _note_submit_attempted(on_checkpoint, through_retry=through_retry)
+        wrapped_on_started = _relay_remote_started(on_started, on_checkpoint)
 
         try:
             # Kwarg passed only when set — same #546 compat rule as
@@ -761,7 +981,18 @@ class GenerationSurface(WorkspaceSurface):
             resolver_kw: dict[str, Any] = (
                 {} if name_resolver is None else {"name_resolver": name_resolver}
             )
-            return await self.transport.generate_video(
+            if through_retry:
+                return await self._video_through_retry(
+                    request=req,
+                    project_id=project_id,
+                    out_dir=out_dir,
+                    poll_timeout_s=poll_timeout_s,
+                    download=download,
+                    on_started=wrapped_on_started,
+                    on_checkpoint=on_checkpoint,
+                    resolver_kw=resolver_kw,
+                )
+            video = await self.transport.generate_video(
                 request=req,
                 project_id=project_id,
                 out_dir=out_dir,
@@ -770,6 +1001,121 @@ class GenerationSurface(WorkspaceSurface):
                 on_started=wrapped_on_started,
                 **resolver_kw,
             )
+            return self._observed(video, retried=False)
 
         except Exception as e:
             await self._raise_with_incident(e, phase="video_generation")
+
+    def _observed(self, result: _ObservedT, retried: bool) -> _ObservedT:
+        """Stamp the path a result took (visibility, retried) and log it.
+
+        A transport without a direct path never enters the retry loop, so its results are
+        stamped with the launch visibility and ``retried=False``. Objects a caller-owned
+        transport returns that are not image or video results pass unchanged.
+        """
+        if not isinstance(result, (GeneratedImage, VideoResult)):
+            return result
+        stamped = _dc_replace(result, visibility=self.visibility.value, retried=retried)
+        logger.info(
+            "generation.path",
+            route=stamped.route,
+            visibility=stamped.visibility,
+            retried=stamped.retried,
+        )
+        return cast("_ObservedT", stamped)
+
+    async def _video_through_retry(
+        self,
+        *,
+        request: GenerateVideoRequest,
+        project_id: str,
+        out_dir: Path | None,
+        poll_timeout_s: float,
+        download: bool,
+        on_started: VideoStartedCallback | None,
+        on_checkpoint: GenerationCheckpointObserver | None,
+        resolver_kw: dict[str, Any],
+    ) -> VideoResult:
+        """A direct-capable transport, through the refusal retry loop (Task 14).
+
+        ``frame_uploads`` lives for this one call, so a retry after a refusal reuses the
+        start frame the first attempt uploaded instead of storing it twice.
+        """
+        frame_uploads: dict[Path, str] = {}
+
+        def transport() -> DirectHttpTransport:
+            return cast("DirectHttpTransport", self.transport)  # re-read: a relaunch replaces it
+
+        return await run_with_retry(
+            cast("RetryHost", self),
+            direct=lambda before: transport().generate_video(
+                request=request,
+                project_id=project_id,
+                out_dir=out_dir,
+                poll_timeout_s=poll_timeout_s,
+                download=download,
+                on_started=on_started,
+                on_before_submit=before,
+                frame_uploads=frame_uploads,
+            ),
+            ui=lambda: transport().generate_video_ui(
+                request=request,
+                project_id=project_id,
+                out_dir=out_dir,
+                poll_timeout_s=poll_timeout_s,
+                download=download,
+                on_started=on_started,
+                **resolver_kw,
+            ),
+            setting=video_fallback_setting(
+                self.settings.browser_visibility,
+                cast("RetryHost", self).visibility,
+                request,
+                measured_run=self.measured_ui_surface,
+            ),
+            on_checkpoint=on_checkpoint,
+            observe=self._observed,
+        )
+
+    async def edit_video(  # noqa: PLR0913
+        self,
+        *,
+        req: EditVideoRequest,
+        project_id: str,
+        out_dir: Path | None = None,
+        poll_timeout_s: float = 600.0,
+        download: bool = True,
+        on_started: VideoStartedCallback | None = None,
+        on_checkpoint: GenerationCheckpointObserver | None = None,
+    ) -> VideoResult:
+        """One video-to-video edit through Flow's own UI on flow.google.com. Costs credits.
+
+        The caller owns the project, so it is created only after the inputs are valid
+        (:func:`~gflow_cli.api.transports.migrated_video_edit.validate_edit_inputs`).
+        """
+        from gflow_cli.api.transports.migrated_video_edit import (  # noqa: PLC0415
+            validate_edit_inputs,
+        )
+
+        if self.transport is None:
+            msg = "FlowApiClient.transport is None - call edit_video inside 'async with client'"
+            raise RuntimeError(msg)
+        if not isinstance(self.transport, VideoEditCapableTransport):
+            msg = f"transport {type(self.transport).__name__} does not support video editing"
+            raise RuntimeError(msg)
+        await validate_edit_inputs(req)
+        warn_if_retiring(
+            req.model, today=_today(), resolution=resolve_local_catalog(self.profile_dir)
+        )
+        try:
+            return await self.transport.edit_video(
+                request=req,
+                project_id=project_id,
+                out_dir=out_dir,
+                poll_timeout_s=poll_timeout_s,
+                download=download,
+                on_started=on_started,
+                on_checkpoint=on_checkpoint,
+            )
+        except Exception as e:
+            await self._raise_with_incident(e, phase="video_edit")

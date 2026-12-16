@@ -83,6 +83,25 @@ def test_verification_error_points_at_network_not_login(monkeypatch: pytest.Monk
     assert "gflow auth login" not in result.output
 
 
+def test_unavailable_profile_fails_with_a_local_retry_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1400: the cookie check could not run. That is local, not a dead session, so
+    the row says so and asks for a retry; it fails the run like a launch error."""
+    _make_profile("alice")
+    _mock_renew(monkeypatch, {"alice": FlowSessionOutcome.PROFILE_UNAVAILABLE})
+
+    result = CliRunner().invoke(main, ["auth", "renew", "--profile", "alice"])
+    as_json = CliRunner().invoke(main, ["auth", "renew", "--profile", "alice", "--json"])
+
+    assert result.exit_code == 1
+    assert "could not run" in result.output
+    assert "retry" in result.output
+    assert "gflow auth login" not in result.output
+    assert "connectivity" not in result.output
+    assert json.loads(as_json.output)[0]["result"] == "profile_unavailable"
+
+
 def test_all_visits_every_profile_with_cookies(monkeypatch: pytest.MonkeyPatch) -> None:
     _make_profile("alice")
     _make_profile("bob")
@@ -112,6 +131,26 @@ def test_profile_in_use_is_skipped_not_failed(monkeypatch: pytest.MonkeyPatch) -
 
     assert result.exit_code == 0, result.output
     assert "skipped" in result.output
+
+
+def test_browser_configuration_failure_in_all_is_reported_as_exit_11(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gflow_cli.errors import ConfigurationError, exit_code_for
+
+    _make_profile("alice")
+    _make_profile("bob")
+    error = ConfigurationError(detail="CHROME_BINARY is invalid")
+    _mock_renew(monkeypatch, {"alice": error, "bob": FlowSessionOutcome.AUTHENTICATED})
+
+    result = CliRunner().invoke(main, ["auth", "renew", "--all", "--json"])
+
+    # One profile's configuration error is its row; the other profiles still renew.
+    assert result.exit_code == exit_code_for(error) == 11, result.output
+    rows = {r["profile"]: r for r in json.loads(result.output)}
+    assert rows["alice"]["result"] == "configuration_error"
+    assert "CHROME_BINARY is invalid" in (rows["alice"]["hint"] or "")
+    assert rows["bob"]["result"] == FlowSessionOutcome.AUTHENTICATED.value
 
 
 def test_profile_and_all_are_mutually_exclusive(monkeypatch: pytest.MonkeyPatch) -> None:

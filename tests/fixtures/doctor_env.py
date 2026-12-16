@@ -31,20 +31,33 @@ CHECK_IDS = (
     "queue.stuck_processing",
     "env.deprecated_vars",
     "env.browsers_missing",
+    "env.browser_binary",
     "env.browser_proxy",
+    "env.gemini_api",
+    "env.unknown_keys",
     "auth.files_present",
     "auth.wire_read",
+    "models.catalog_drift",
 )
 
 
 @pytest.fixture
-def healthy_doctor_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def healthy_doctor_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Make the env-shaped checks pass: browsers installed, auth present."""
-    for var in ("GFLOW_CLI_PREFER_CLASSIC", "GFLOW_CLI_FORCE_AGENT_UI", "GEMINI_API_KEY"):
+    for var in (
+        "GFLOW_CLI_PREFER_CLASSIC",
+        "GFLOW_CLI_FORCE_AGENT_UI",
+        "GEMINI_API_KEY",
+        "CHROME_BINARY",
+    ):
         monkeypatch.delenv(var, raising=False)
+    # env.gemini_api: never the developer's own key.
+    monkeypatch.setenv("GFLOW_CLI_GEMINI_MEDIA_API_KEY", "")
+    # env.unknown_keys (#1726) reads ./.env: never the developer's own.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         "gflow_cli.browser_manager.installed_chromium_version",
-        lambda: "139.0.7258.5",
+        lambda *_args: "139.0.7258.5",
     )
     monkeypatch.setattr(
         "gflow_cli.profile_store.list_profiles",
@@ -65,3 +78,11 @@ def healthy_doctor_env(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"status": "accepted", "build": "boq_labs-flow-frontend_20261110.00_p0"}
 
     monkeypatch.setattr("gflow_cli.api.flow_wire.health", accepted)
+
+    # models.catalog_drift (#1550): the live catalog matches gflow's mapping; nothing is sent.
+    from gflow_cli.services import doctor
+
+    def matching(_settings: object, _profile: str | None = None) -> list[doctor.Finding]:
+        return [doctor.Finding("models.catalog_drift", "pass", "15 families, all mapped", "")]
+
+    monkeypatch.setattr(doctor, "check_model_catalog", matching)

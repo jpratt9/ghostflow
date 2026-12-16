@@ -65,6 +65,80 @@ class TestMcpToolListing:
             "MCP video tool missing 'tools' (CLI parity)"
         )
 
+    @pytest.mark.parametrize("tool_name", ["gflow_generate_image", "gflow_generate_video"])
+    def test_generate_tools_schema_has_out_file_and_no_deprecated_output(
+        self, mcp_server: Any, tool_name: str
+    ) -> None:
+        """Both generate tools expose out_file and have retired output in schema (#1158)."""
+        tool = mcp_server._tool_manager._tools[tool_name]
+        props = tool.parameters.get("properties", {})
+        assert "out_file" in props, f"{tool_name} missing 'out_file' property in schema"
+        assert "output" not in props, f"{tool_name} must no longer expose 'output' in schema"
+        out_file_desc = props["out_file"].get("description", "")
+        assert out_file_desc, f"{tool_name} out_file property description must not be empty"
+        assert "inside the configured output directory" in (tool.description or "")
+
+    def test_plugin_manifest_lists_every_registered_tool(self) -> None:
+        """#1407: ``lhm.plugin.json`` lists exactly the tools the server registers.
+
+        Read from the decorators, not the live server: registration is an import side
+        effect and the no-spend policy removes tools, so the live set depends on test order.
+        """
+        import json
+        import re
+
+        root = Path(__file__).resolve().parents[2]
+        registered = {
+            name
+            for path in (root / "src" / "gflow_cli" / "mcp").glob("*.py")
+            for name in re.findall(
+                r'@server\.tool\(\s*name="(\w+)"', path.read_text(encoding="utf-8")
+            )
+        }
+        manifest = json.loads((root / "lhm.plugin.json").read_text(encoding="utf-8"))
+        listed = {tool["name"] for tool in manifest["tools"]}
+        assert len(registered) >= 27
+        assert listed == registered, (
+            f"missing: {sorted(registered - listed)}, extra: {sorted(listed - registered)}"
+        )
+
+    def test_plugin_manifest_entries_match_the_server(self, mcp_server: Any) -> None:
+        """The marketplace listing shows each tool's own description and input schema.
+
+        Fix a failure by copying the registered tool's ``description`` and ``parameters``
+        into its ``lhm.plugin.json`` entry.
+        """
+        import json
+
+        root = Path(__file__).resolve().parents[2]
+        manifest = json.loads((root / "lhm.plugin.json").read_text(encoding="utf-8"))
+        tools = mcp_server._tool_manager._tools
+        stale = [
+            (entry["name"], field)
+            for entry in manifest["tools"]
+            for field, live in (
+                ("description", tools[entry["name"]].description),
+                ("inputSchema", tools[entry["name"]].parameters),
+            )
+            if entry[field] != live
+        ]
+        assert stale == []
+
+    def test_every_docs_pointer_in_a_tool_resolves(self, mcp_server: Any) -> None:
+        """A tool or parameter description that names ``gflow://docs/<topic>`` names a
+        topic the docs resource serves, so the pointer cannot go dead silently."""
+        import json
+        import re
+
+        from gflow_cli.mcp.resources import MCP_DOC_SLUGS
+
+        text = json.dumps(
+            [(t.description, t.parameters) for t in mcp_server._tool_manager._tools.values()]
+        )
+        topics = set(re.findall(r"gflow://docs/([a-z0-9-]+)", text))
+        assert "browser-modes" in topics
+        assert topics <= MCP_DOC_SLUGS, sorted(topics - MCP_DOC_SLUGS)
+
 
 # ---------------------------------------------------------------------------
 # gflow_list_tools
@@ -84,6 +158,36 @@ class TestListTools:
         assert "creative-director" in names
         cd = next(t for t in payload["tools"] if t["name"] == "creative-director")
         assert {"name", "title", "description", "category"} <= cd.keys()
+
+    @pytest.mark.asyncio
+    async def test_list_tools_carries_options_and_styles(self) -> None:
+        """An agent refused for an unknown option or style can look up the valid ones (#1831),
+        as ``gflow tools show`` prints them."""
+        from gflow_cli.mcp.tools import gflow_list_tools
+
+        payload = await gflow_list_tools()
+        cd = next(t for t in payload["tools"] if t["name"] == "creative-director")
+        assert "style" in cd["options"]
+        assert {"name": "cinema", "category": "image"} in cd["styles"]
+        storyboard = next(t for t in payload["tools"] if t["name"] == "storyboard")
+        assert (storyboard["options"], storyboard["styles"]) == (["panels"], [])
+
+    @pytest.mark.asyncio
+    async def test_list_tools_requires_env_matches_the_cli(self) -> None:
+        """An agent can tell a tool needs an LLM endpoint, as ``tools list --json`` says (#1845)."""
+        import json
+
+        from click.testing import CliRunner
+
+        from gflow_cli.cli import main
+        from gflow_cli.mcp.tools import gflow_list_tools
+
+        cli = CliRunner().invoke(main, ["tools", "list", "--json"])
+        assert cli.exit_code == 0, cli.output
+        expected = {t["name"]: t["requires_env"] for t in json.loads(cli.stdout)["tools"]}
+        payload = await gflow_list_tools()
+        assert {t["name"]: t["requires_env"] for t in payload["tools"]} == expected
+        assert expected["creative-director"] == ["GFLOW_CLI_LLM_API_KEY"]
 
 
 # ---------------------------------------------------------------------------
@@ -106,11 +210,9 @@ class TestStdoutRedirection:
         class MockStderr:
             buffer = io.BytesIO()
 
-        # Patch sys streams and modules to pretend we are not in pytest
         with (
             patch("sys.stdout", mock_stdout),
             patch("sys.stderr", MockStderr()),
-            patch("sys.modules", {}),
             patch("gflow_cli.mcp.server.io.TextIOWrapper") as mock_wrapper,
         ):
             _redirect_stdout_to_stderr()
@@ -203,7 +305,7 @@ class TestToolExecution:
         """gflow_generate_image should return a dict with status and params when wired."""
         from unittest.mock import AsyncMock, patch
 
-        from gflow_cli.mcp.tools import gflow_generate_image
+        from gflow_cli.mcp.image_tools import gflow_generate_image
 
         with (
             patch(
@@ -228,6 +330,29 @@ class TestToolExecution:
         assert result["status"] == "completed"
         assert "params" in result
         assert result["params"]["prompt"] == "test sunset"
+
+    @pytest.mark.asyncio
+    async def test_generate_image_queues_additional_aspect_and_decodes_in_codec(self) -> None:
+        """#1967: gflow_generate_image passes new aspects into the worker payload and codec."""
+        from unittest.mock import AsyncMock, patch
+
+        from gflow_cli.api.image import Aspect, GenerateImageRequest
+        from gflow_cli.mcp.image_tools import gflow_generate_image
+        from gflow_cli.worker.codec import decode_payload
+
+        run_task = AsyncMock(return_value={"status": "completed", "task_id": "t1", "files": []})
+        with (
+            patch("gflow_cli.mcp.tools._resolve_and_validate_profile", return_value="default"),
+            patch("gflow_cli.mcp.tools._run_generation_task", new=run_task),
+        ):
+            result = await gflow_generate_image(prompt="feed ad", model="nano2", aspect="4:5")
+
+        assert result["params"]["aspect"] == "4:5"
+        queued = run_task.await_args.kwargs["payload"]
+        assert queued["aspect"] == "4:5"
+        decoded = decode_payload("t2i", queued)
+        assert isinstance(decoded.request, GenerateImageRequest)
+        assert decoded.request.aspect is Aspect.PORTRAIT_FOUR_FIVE
 
     @pytest.mark.asyncio
     async def test_generate_video_returns_structured_response(self) -> None:
@@ -265,7 +390,7 @@ class TestToolExecution:
         """A valid MCP `tools` array is adapted to CLI --tool specs in params."""
         from unittest.mock import AsyncMock, patch
 
-        from gflow_cli.mcp.tools import gflow_generate_image
+        from gflow_cli.mcp.image_tools import gflow_generate_image
 
         with (
             patch(
@@ -293,10 +418,10 @@ class TestToolExecution:
 
     @pytest.mark.asyncio
     async def test_generate_image_rejects_malformed_tools(self) -> None:
-        """A malformed `tools` item returns a clean invalid_tools error."""
+        """A malformed `tools` item returns a structured invalid_tools RFC 9457 error."""
         from unittest.mock import patch
 
-        from gflow_cli.mcp.tools import gflow_generate_image
+        from gflow_cli.mcp.image_tools import gflow_generate_image
 
         # Profile resolution must succeed first so tools validation is reached.
         with patch(
@@ -305,7 +430,13 @@ class TestToolExecution:
         ):
             result = await gflow_generate_image(prompt="a cat", tools=[{"options": {"style": "x"}}])
         assert result["status"] == "invalid_tools"
-        assert "tools" in result["error"]
+        err = result["error"]
+        assert isinstance(err, dict)
+        assert err["type"] == "https://gflow-cli.dev/errors/bad-parameter"
+        assert err["status"] == 400
+        assert (err["charged"], err["next_action"], err["retryable"]) == ("no", "fix_input", False)
+        assert "Item 0" in err["detail"]
+        assert "tools" in err["detail"]
 
     @pytest.mark.asyncio
     async def test_generate_video_adapts_tools_to_specs(self) -> None:
@@ -438,6 +569,53 @@ class TestCliMcpParameterSymmetry:
         assert required_in_both.issubset(schema_props), (
             f"MCP tool missing CLI params: {required_in_both - schema_props}"
         )
+
+    def test_video_tool_schema_exposes_nullable_integer_max_credits(self, mcp_server: Any) -> None:
+        tool = mcp_server._tool_manager._tools["gflow_generate_video"]
+        properties = tool.parameters["properties"]
+        assert "max_credits" in properties
+        assert "integer" in str(properties["max_credits"])
+        assert any(item.get("minimum") == 0 for item in properties["max_credits"].get("anyOf", []))
+
+
+@pytest.mark.asyncio
+async def test_negative_video_cap_is_rejected_before_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from gflow_cli.mcp import tools as mcp_tools
+
+    acquire = AsyncMock(return_value=False)
+    monkeypatch.setattr(mcp_tools._rate_limiter, "acquire", acquire)
+    result = await mcp_tools.gflow_generate_video(prompt="cat", max_credits=-1)
+    assert result["error"]["title"] == "Invalid max_credits"
+    acquire.assert_not_awaited()
+
+
+def test_video_payload_round_trips_max_credits() -> None:
+    from gflow_cli.mcp.generation_params import VideoPayloadInputs
+    from gflow_cli.mcp.tools import _build_video_payload
+
+    common: dict[str, Any] = dict(
+        prompt="cat",
+        mode="t2v",
+        aspect="9:16",
+        count=1,
+        model=None,
+        duration=None,
+        resolution=None,
+        tool_specs=(),
+        project=None,
+        project_name=None,
+    )
+
+    def payload(max_credits: int | None) -> dict[str, Any]:
+        return _build_video_payload(VideoPayloadInputs(**common, max_credits=max_credits))
+
+    assert payload(12)["max_credits"] == 12
+    assert "max_credits" not in payload(None)
+    assert payload(-1)["max_credits"] == -1
 
 
 # ---------------------------------------------------------------------------
@@ -901,7 +1079,7 @@ class TestUiModeEnvelopeShape:
         ``resp["error"]["title"]`` crashed with ``TypeError`` — the exact hazard
         the video tool's own comment says it added ``_bad_param`` to prevent.
         """
-        from gflow_cli.mcp.tools import gflow_generate_image
+        from gflow_cli.mcp.image_tools import gflow_generate_image
 
         result = await gflow_generate_image(prompt="x", ui_mode="bogus")
         assert result["status"] == "error"
@@ -913,7 +1091,7 @@ class TestUiModeEnvelopeShape:
         """CLI ``--ui-mode`` is ``click.Choice(case_sensitive=False)``; the MCP
         image param must match. Asserted via the echoed value in the detail so
         the test never reaches a real generation."""
-        from gflow_cli.mcp.tools import gflow_generate_image
+        from gflow_cli.mcp.image_tools import gflow_generate_image
 
         result = await gflow_generate_image(prompt="x", ui_mode="BOGUS")
         assert "'bogus'" in result["error"]["detail"]

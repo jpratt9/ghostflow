@@ -7,8 +7,8 @@ Two signals on ``git diff <base>...HEAD``, both invisible when reading a diff:
      its insertions by more than 50 lines AND more than 3x — a gutted file still
      passes every link and hygiene gate.
   B. A deleted path (file, or a directory that no longer exists at HEAD) still
-     referenced from a tracked text file — e.g. a workflow ``paths:``
-     entry that would quietly stop matching anything. ``CHANGELOG.md`` is
+     referenced from a tracked text file — e.g. a Dependabot ``directory:``
+     entry that would quietly stop monitoring anything. ``CHANGELOG.md`` is
      ignored: history legitimately names removed paths.
 
 ALWAYS exits 0 — a genuine removal is legitimate and the author says so in the

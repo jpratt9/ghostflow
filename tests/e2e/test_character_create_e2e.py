@@ -55,6 +55,8 @@ from typing import cast
 
 import pytest
 
+from tests.e2e._redacted_env import RedactedEnv
+
 # File-level e2e + cost sub-marker (registered in pyproject.toml).
 pytestmark = [pytest.mark.e2e, pytest.mark.e2e_character]
 
@@ -113,27 +115,23 @@ def _require_project() -> str:
     return project
 
 
-def _character_env(e2e_env: dict[str, str]) -> dict[str, str]:
+def _character_env(e2e_env: RedactedEnv) -> RedactedEnv:
     """Overlay character-locale + UTF-8 onto the isolated ``e2e_env``.
 
     ``e2e_env`` already pins PYTHONUTF8=1, an isolated GFLOW_CLI_DB_PATH, an
     isolated output dir, and the active profile. The DB is isolated so the
     idempotency assertion counts only THIS test's rows.
     """
-    env = dict(e2e_env)
+    env = e2e_env.copy()
     env["PYTHONUTF8"] = "1"  # explicit: accented names must round-trip byte-for-byte
-    # The autouse `_isolate_settings` fixture points GFLOW_CLI_HOME at a temp
-    # dir that holds no profiles, and `e2e_env` inherits it — a child process
-    # would resolve "no session for profile <name>" and exit 2 before touching
-    # Flow. Drop it so the subprocess finds the REAL platformdirs home where
-    # `gflow auth login` planted the session. The isolated GFLOW_CLI_DB_PATH is
-    # deliberately kept: only the catalog is isolated, not the session.
-    env.pop("GFLOW_CLI_HOME", None)
+    # `e2e_env` restores the developer's real GFLOW_CLI_HOME (or drops the
+    # autouse isolation if none was configured) so the subprocess resolves
+    # the profile session while keeping DB and output dir isolated (#745).
     return env
 
 
 def _run_gflow(
-    args: list[str], env: dict[str, str], timeout: float
+    args: list[str], env: RedactedEnv, timeout: float
 ) -> subprocess.CompletedProcess[str]:
     """Run ``gflow`` in a subprocess and capture stdout/stderr/exit-code.
 
@@ -202,7 +200,7 @@ def _open_db(env: dict[str, str]) -> sqlite3.Connection:
 # ---------------------------------------------------------------------------
 
 
-def test_character_create_binds_parent_entity(e2e_env: dict[str, str]) -> None:
+def test_character_create_binds_parent_entity(e2e_env: RedactedEnv) -> None:
     """Live ``character create`` (1 image generation, zero credits): the face generation must
     bind to the created entity, and the read-back must land in the SAME
     existing project.
@@ -303,7 +301,7 @@ def test_character_create_binds_parent_entity(e2e_env: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_character_create_partial_saga_recoverable(e2e_env: dict[str, str]) -> None:
+def test_character_create_partial_saga_recoverable(e2e_env: RedactedEnv) -> None:
     """A create interrupted mid-saga RESUMES on the next run instead of double-spending.
 
     The crash IS injected here, by flipping the recorded operation row back to
@@ -444,7 +442,7 @@ def test_character_create_partial_saga_recoverable(e2e_env: dict[str, str]) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_character_personality_utf8(e2e_env: dict[str, str]) -> None:
+def test_character_personality_utf8(e2e_env: RedactedEnv) -> None:
     """Accented ``--name`` and ``--personality`` survive the full create →
     read-back round-trip byte-for-byte.
 
@@ -535,7 +533,7 @@ def test_character_personality_utf8(e2e_env: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_character_create_format_prompt_clicks_format_button(e2e_env: dict[str, str]) -> None:
+def test_character_create_format_prompt_clicks_format_button(e2e_env: RedactedEnv) -> None:
     """Live ``character create --format-prompt`` (1 image generation, zero credits): Flow's
     in-editor **Format** button must actually be found, enabled, and clicked.
 
@@ -557,6 +555,7 @@ def test_character_create_format_prompt_clicks_format_button(e2e_env: dict[str, 
     project_id = _require_project()
     env = _character_env(e2e_env)
     env["GFLOW_CLI_LOG_FORMAT"] = "json"  # make the transport events assertable
+    env["GFLOW_CLI_LOG_LEVEL"] = "INFO"  # they are INFO; the CLI defaults to WARNING (#1332)
     profile = env["GFLOW_CLI_PROFILE"]
     locale = os.environ.get(_LOCALE_ENV, _DEFAULT_LOCALE)
     face = os.environ.get(_FACE_ENV, _DEFAULT_FACE_PROMPT)
@@ -628,7 +627,7 @@ def test_character_create_format_prompt_clicks_format_button(e2e_env: dict[str, 
 # ---------------------------------------------------------------------------
 
 
-def test_create_never_leaves_an_untitled_orphan(e2e_env: dict[str, str]) -> None:
+def test_create_never_leaves_an_untitled_orphan(e2e_env: RedactedEnv) -> None:
     """Whatever happens, the project must not gain an unnamed, ref-less entity.
 
     The saga creates its entity up front (free) and only names it in the final
@@ -709,7 +708,7 @@ def test_create_never_leaves_an_untitled_orphan(e2e_env: dict[str, str]) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_character_create_attaches_voice_and_personality(e2e_env: dict[str, str]) -> None:
+def test_character_create_attaches_voice_and_personality(e2e_env: RedactedEnv) -> None:
     """Live ``create --voice --personality`` then ``show``: BOTH must survive the round trip.
 
     **Until this test, ``--voice`` had never been exercised end-to-end.** A repo-wide
@@ -842,3 +841,113 @@ def test_character_create_attaches_voice_and_personality(e2e_env: dict[str, str]
     assert shown_personality == personality, (
         f"personality corrupted on read-back: sent {personality!r}, got {shown_personality!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# #1811 — a slot without a media id is reported, never silently empty
+# ---------------------------------------------------------------------------
+
+
+async def test_saga_slot_lookup_reads_each_body_and_face_media_id(
+    e2e_env: RedactedEnv, e2e_profile_dir: Path, tmp_path: Path
+) -> None:
+    """The saga's slot read-back on a live character (2 image generations, zero credits).
+
+    ``_character_slot_from_entity`` is how the ``character create`` saga (``movie run``
+    with entity characters on any host; ``character create`` on labs) recovers a slot's
+    ids after the labs capture times out. It used to read each workflow's media id only
+    from the labs listing, which answers 404 on an account served flow.google.com, so
+    the body slot came back with an empty id and no file (#1811). Without the ``Zzl0ze``
+    read, slot 1 here returns ``""`` and this test fails.
+
+    The character is built with ``gflow character create`` (its ids are the input) and
+    moved to Flow's Trash afterwards, and any slot image it downloaded is deleted.
+    """
+    from gflow_cli.api.client import FlowApiClient
+    from gflow_cli.config import Settings
+    from gflow_cli.paths import extension_from_magic
+
+    _require_character_optin()
+    project_id = _require_project()
+    env = _character_env(e2e_env)
+
+    created = _run_gflow(
+        [
+            "character",
+            "create",
+            "--project",
+            project_id,
+            "--name",
+            f"e2e-media-{uuid.uuid4().hex[:8]}",
+            "--face-prompt",
+            os.environ.get(_FACE_ENV, _DEFAULT_FACE_PROMPT),
+            "--body-prompt",
+            "full body of the same woman, standing, plain studio background",
+            # No --locale: flow.google.com's character editor refuses it with exit 36 (#1587).
+            "--json",
+        ],
+        env,
+        _CREATE_TIMEOUT_S,
+    )
+    assert created.returncode == 0, (
+        f"character create exited {created.returncode}\n"
+        f"STDOUT:\n{created.stdout}\nSTDERR:\n{created.stderr}"
+    )
+    character = cast(
+        "dict[str, object]", _parse_json_stdout(created, "character create")["character"]
+    )
+    entity_id = str(character["entity_id"])
+    workflow_ids = cast("list[str]", character["workflow_ids"])
+    try:
+        assert len(workflow_ids) == 2, character
+        # Slot images download under tmp_path, not the user's output directory.
+        settings = Settings().model_copy(update={"output_dir": tmp_path})
+        async with FlowApiClient(profile_dir=e2e_profile_dir, settings=settings) as client:
+            slots = [
+                await client._character_slot_from_entity(  # noqa: SLF001
+                    project_id=project_id, entity_id=entity_id, image_reference_index=index
+                )
+                for index in (0, 1)
+            ]
+        shown = _run_gflow(
+            ["character", "show", "--project", project_id, "--id", entity_id, "--json"],
+            env,
+            _SHOW_TIMEOUT_S,
+        )
+        assert shown.returncode == 0, f"character show failed: {shown.stderr[-500:]}"
+    except BaseException:
+        _run_gflow(  # best effort: the assertion above is the failure to report
+            ["character", "rm", "--project", project_id, "--id", entity_id, "--yes"],
+            env,
+            _CREATE_TIMEOUT_S,
+        )
+        raise
+    removed = _run_gflow(
+        ["character", "rm", "--project", project_id, "--id", entity_id, "--yes"],
+        env,
+        _CREATE_TIMEOUT_S,
+    )
+    assert all(slot is not None for slot in slots), slots
+    found = cast("list[tuple[str, str, object]]", slots)
+    assert [wf for wf, _m, _p in found] == workflow_ids, found
+    media = [m for _wf, m, _p in found]
+    paths = [p for _wf, _m, p in found]
+    assert all(media) and media[0] != media[1], f"a slot has no media id of its own: {found}"
+    # Each id must be its own slot's: the face is the entity's thumbnail, and any id the
+    # editor reported at creation must come back in the same slot.
+    shown_char = cast("dict[str, object]", _parse_json_stdout(shown, "character show")["character"])
+    assert media[0] == shown_char["thumbnail_media_id"], (found, shown_char)
+    reported = cast("list[str]", character["primary_media_ids"])
+    assert all(not want or got == want for got, want in zip(media, reported, strict=True)), (
+        f"a slot holds another slot's media id: read {media}, created {reported}"
+    )
+    # Each slot's image is downloaded: through the project's Zzl0ze media URL when the labs
+    # media route answers 401 for an account with no labs session (#1940).
+    assert len(paths) == 2 and all(p is not None for p in paths), found
+    for path in paths:
+        head = Path(str(path)).read_bytes()[:12]
+        assert extension_from_magic(head) is not None, f"slot file is not an image: {head!r}"
+    for path in paths:
+        if path is not None:
+            Path(str(path)).unlink()
+    assert removed.returncode == 0, f"cleanup failed: {removed.stderr[-500:]}"

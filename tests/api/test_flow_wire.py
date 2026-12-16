@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +23,8 @@ from gflow_cli.api import flow_wire
 from gflow_cli.api.flow_wire import WireFallbackReason, WireReadUnavailable
 from gflow_cli.auth.cookies import CookieStoreUnreadable
 from gflow_cli.errors import NetworkError, RateLimitError
+
+_REAL_NATIVE_OS_PROXIES = flow_wire._native_os_proxies  # pyright: ignore[reportPrivateUsage]
 
 _FAKE_COOKIES = [("SID", "fake-sid-value"), ("__Secure-3PSID", "fake-3psid"), ("OSID", "fake-osid")]
 _FAKE_AT = "AFAKEATTOKEN:1700000000000"
@@ -133,6 +136,49 @@ async def test_a_second_read_in_the_process_reuses_at(profile: Path, flow: _Flow
 
     assert len(flow.gets) == 1
     assert len(flow.posts) == 2
+
+
+_ZERO_REPLY = (
+    ")]}'\n\n10\n"
+    '[["wrb.fr","nzlxg","[null,1,2,2,null,null,[1797690472,788000000]]",'
+    'null,null,null,"generic"]]\n'
+)
+
+
+async def test_a_zero_balance_reads_as_zero_and_keeps_the_token(profile: Path, flow: _Flow) -> None:
+    """#1632: the measured zero-balance frame is a reading, not an unparseable reply."""
+    flow.rpc = lambda _r: httpx.Response(200, text=_ZERO_REPLY)
+
+    assert (await flow_wire.read_credits(profile)).credits == 0
+    assert (await flow_wire.read_credits(profile)).credits == 0
+    assert len(flow.gets) == 1  # `at` was not dropped as after a bad reply
+    assert len(flow.posts) == 2
+
+
+async def test_a_zero_balance_refuses_a_direct_submit_with_exit_37(
+    profile: Path, flow: _Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1632: the pre-submit gate sees the measured zero frame as 0 credits and raises exit 37;
+    the balance read is the only request sent."""
+    from gflow_cli.api.transports.direct_http._transport import refuse_empty_balance
+    from gflow_cli.config import reset_settings
+    from gflow_cli.errors import InsufficientCreditsError, exit_code_for
+
+    flow.rpc = lambda _r: httpx.Response(200, text=_ZERO_REPLY)
+    monkeypatch.setenv("GFLOW_CLI_WIRE_READS", "1")
+    reset_settings()
+
+    with pytest.raises(InsufficientCreditsError) as refused:
+        await refuse_empty_balance(profile)
+
+    assert exit_code_for(refused.value) == 37
+    assert [p.url.params["rpcids"] for p in flow.posts] == ["nzlxg"]
+    hint = refused.value.remediation_hint
+    # Not the class default: no submit control was replaced and no cheaper model is implied.
+    assert "replaced the submit control" not in hint and "cheaper" not in hint, hint
+    assert "0 credits" in hint and "nothing was sent" in hint, hint
+    # Nothing measured a monthly grant; an explicit --model leaves the direct route.
+    assert "monthly" not in hint and "--model" in hint, hint
 
 
 async def test_five_concurrent_reads_share_one_shell_get(profile: Path, flow: _Flow) -> None:
@@ -339,19 +385,34 @@ async def test_one_connect_error_then_success_reads_the_balance(profile: Path, f
 async def test_the_whole_read_is_bounded_by_a_total_deadline(
     profile: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def hang(_r: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(30)
-        return httpx.Response(200, text=_SHELL)
+    now = [1000.0]
+    stages: list[str] = []
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def read_cookies(_p: Path) -> list[tuple[str, str]]:
+        stages.append("cookies")
+        now[0] += 2.0
+        return list(_FAKE_COOKIES)
+
+    async def slow_http(request: httpx.Request) -> httpx.Response:
+        stages.append(request.method)
+        now[0] += 2.0
+        # Yield a few loop ticks so the scheduled timeout fires and cancels this stall
+        # (Python 3.11's wait_for runs the awaitable in its own task and needs more ticks).
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return httpx.Response(200, text=_SHELL if request.method == "GET" else _REPLY)
 
     real = httpx.AsyncClient
+    monkeypatch.setattr(flow_wire, "read_cookies_for", read_cookies)
     monkeypatch.setattr(
-        httpx, "AsyncClient", functools.partial(real, transport=httpx.MockTransport(hang))
+        httpx, "AsyncClient", functools.partial(real, transport=httpx.MockTransport(slow_http))
     )
-    monkeypatch.setattr(flow_wire, "_TOTAL_S", 0.05)
 
     with pytest.raises(WireReadUnavailable) as exc:
         await flow_wire.read_credits(profile)
     assert _reason(exc) is WireFallbackReason.NETWORK
+    assert stages == ["cookies", "GET", "POST"]
 
 
 def test_the_client_timeouts_are_connect_3s_total_5s() -> None:
@@ -657,14 +718,7 @@ async def test_an_environment_proxy_skips_the_wire(
     `getproxies` (environment, and on Windows the system proxy) decides."""
     import urllib.request
 
-    for name in (
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "ALL_PROXY",
-        "https_proxy",
-        "http_proxy",
-        "all_proxy",
-    ):
+    for name in [k for k in os.environ if k.lower().endswith("_proxy")]:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(var, "http://127.0.0.1:3128")
     monkeypatch.setattr(flow_wire, "getproxies", urllib.request.getproxies)
@@ -817,6 +871,15 @@ async def test_health_reports_a_system_or_env_proxy_like_the_read_path(
     assert reads == [] and flow.gets == []
 
 
+def test_no_proxy_alone_is_not_a_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One rule for the wire reads and the direct route: ``NO_PROXY`` alone (the ``no`` key)
+    configures no proxy, so a planned direct video still gets its pre-launch balance read."""
+    monkeypatch.setattr(flow_wire, "getproxies", lambda: {"no": "localhost"})
+    assert flow_wire.proxy_configured() is False
+    monkeypatch.setattr(flow_wire, "getproxies", lambda: {"no": "x", "https": "http://p:1"})
+    assert flow_wire.proxy_configured() is True
+
+
 async def test_health_raises_the_security_refusal_for_a_profile_outside_home(
     tmp_path: Path, flow: _Flow, wire_on: None
 ) -> None:
@@ -862,7 +925,7 @@ async def test_health_reports_throttling_and_then_sends_nothing(
 async def test_health_passes_every_fallback_reason_through(
     profile: Path, wire_on: None, monkeypatch: pytest.MonkeyPatch, reason: WireFallbackReason
 ) -> None:
-    async def fails(_p: Path) -> object:
+    async def fails(_p: Path, **_kw: object) -> object:
         raise WireReadUnavailable(reason)
 
     monkeypatch.setattr(flow_wire, "read_credits", fails)
@@ -873,7 +936,7 @@ async def test_health_passes_every_fallback_reason_through(
 async def test_health_turns_a_wire_bug_into_unexpected(
     profile: Path, wire_on: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def boom(_p: Path) -> object:
+    async def boom(_p: Path, **_kw: object) -> object:
         raise RuntimeError("SID=fake-sid-value")
 
     monkeypatch.setattr(flow_wire, "read_credits", boom)
@@ -1000,3 +1063,711 @@ def test_doctor_returns_within_the_budget_when_the_cookie_read_blocks(
 
     assert finding.summary.startswith("status=store_unreadable")
     assert elapsed < 2.0, elapsed
+
+
+# --- the model catalog read (#1550): the same shell and rules, rpcid HTrJv ---------------
+
+
+def _htrjv_reply(payload: object) -> str:
+    import json
+
+    inner = json.dumps(payload)
+    return ")]}'\n" + json.dumps([["wrb.fr", "HTrJv", inner, None, None, None, "generic"]]) + "\n"
+
+
+async def test_the_catalog_read_posts_htrjv_and_returns_its_payload(
+    profile: Path, flow: _Flow
+) -> None:
+    families = [["Veo 3.1 - Lite", [["veo_3_1_t2v_lite"]], True, "veo_3_1_lite"]]
+    flow.rpc = lambda _r: httpx.Response(200, text=_htrjv_reply([families]))
+
+    assert await flow_wire.read_model_catalog(profile) == [families]
+    assert flow.posts[0].url.params["rpcids"] == "HTrJv"
+    assert len(flow.gets) == 1
+
+
+async def test_a_catalog_reply_without_htrjv_is_unparseable(profile: Path, flow: _Flow) -> None:
+    flow.rpc = lambda _r: httpx.Response(200, text=_REPLY)  # an nzlxg frame, not HTrJv
+
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_model_catalog(profile)
+    assert _reason(exc) is WireFallbackReason.UNPARSEABLE
+
+
+async def test_an_undecodable_catalog_frame_is_unparseable(profile: Path, flow: _Flow) -> None:
+    import json
+
+    frame = [["wrb.fr", "HTrJv", "{not json", None, None, None, "generic"]]
+    reply = ")]}'\n" + json.dumps(frame) + "\n"
+    flow.rpc = lambda _r: httpx.Response(200, text=reply)
+
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_model_catalog(profile)
+    assert _reason(exc) is WireFallbackReason.UNPARSEABLE
+
+
+# --- #1242: signed-out mark TTL, health() preservation, passed settings, session_recovered ---
+
+
+async def test_signed_out_mark_expires_after_ttl_and_recovers(
+    profile: Path, flow: _Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1242(1): a signed-out mark suppresses rapid repeats, then lifts after its TTL."""
+    now = [1000.0]
+    monkeypatch.setattr(flow_wire, "_clock", lambda: now[0])
+
+    flow.shell = lambda _r: httpx.Response(200, text=_SIGNED_OUT_SHELL)
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_credits(profile)
+    assert _reason(exc) is WireFallbackReason.SIGNED_OUT_SHELL
+
+    # Before TTL expiry, repeats do not touch Flow again.
+    now[0] += flow_wire._SIGNED_OUT_TTL_S - 1.0  # pyright: ignore[reportPrivateUsage]
+    flow.shell = lambda _r: httpx.Response(200, text=_SHELL)
+    with pytest.raises(WireReadUnavailable):
+        await flow_wire.read_credits(profile)
+    assert (len(flow.gets), len(flow.posts)) == (1, 0)
+
+    # Past TTL expiry and still signed out -> re-probes once and re-marks.
+    now[0] += 2.0
+    flow.shell = lambda _r: httpx.Response(200, text=_SIGNED_OUT_SHELL)
+    with pytest.raises(WireReadUnavailable) as exc2:
+        await flow_wire.read_credits(profile)
+    assert _reason(exc2) is WireFallbackReason.SIGNED_OUT_SHELL
+    assert len(flow.gets) == 2
+
+    # Past the second TTL expiry and signed back in -> recovers cleanly.
+    now[0] += flow_wire._SIGNED_OUT_TTL_S + 1.0  # pyright: ignore[reportPrivateUsage]
+    flow.shell = lambda _r: httpx.Response(200, text=_SHELL)
+    info = await flow_wire.read_credits(profile)
+    assert info.credits == 42
+    assert (len(flow.gets), len(flow.posts)) == (3, 1)
+    assert profile not in flow_wire._signed_out  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["store_unreadable", "network", "proxy_configured", "throttled", "unexpected"],
+)
+async def test_health_preserves_signed_out_mark_when_flow_never_answers(
+    profile: Path,
+    flow: _Flow,
+    wire_on: None,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """#1242(2): health() only drops an existing signed-out mark when Flow actually answers."""
+    flow.shell = lambda _r: httpx.Response(200, text=_SIGNED_OUT_SHELL)
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_credits(profile)
+    assert _reason(exc) is WireFallbackReason.SIGNED_OUT_SHELL
+
+    with monkeypatch.context() as m:
+        if failure_mode == "store_unreadable":
+
+            def unreadable(_p: Path) -> list[tuple[str, str]]:
+                raise CookieStoreUnreadable("locked")
+
+            m.setattr(flow_wire, "read_cookies_for", unreadable)
+        elif failure_mode == "network":
+
+            def down(_r: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectError("offline")
+
+            m.setattr(flow, "shell", down)
+        elif failure_mode == "proxy_configured":
+            m.setattr(flow_wire, "getproxies", lambda: {"https": "http://127.0.0.1:3128"})
+        elif failure_mode == "throttled":
+            flow_wire._throttled[profile] = (flow_wire._clock() + 30.0, 429)  # pyright: ignore[reportPrivateUsage]
+        elif failure_mode == "unexpected":
+
+            async def boom(_p: Path, **_kw: object) -> object:
+                raise RuntimeError("boom")
+
+            m.setattr(flow_wire, "read_credits", boom)
+
+        probe = await flow_wire.health(profile)
+        assert probe["status"] == failure_mode
+
+    flow_wire._throttled.pop(profile, None)  # pyright: ignore[reportPrivateUsage]
+    flow.gets.clear()
+    flow.shell = lambda _r: httpx.Response(200, text=_SHELL)
+    with pytest.raises(WireReadUnavailable) as after:
+        await flow_wire.read_credits(profile)
+    assert _reason(after) is WireFallbackReason.SIGNED_OUT_SHELL
+    assert flow.gets == []
+
+    # When health() does reach Flow and Flow returns 401, the mark updates to HTTP_401.
+    flow.rpc = lambda _r: httpx.Response(401, text="")
+    assert await flow_wire.health(profile) == {"status": "http_401", "build": None}
+    with pytest.raises(WireReadUnavailable) as after_401:
+        await flow_wire.read_credits(profile)
+    assert _reason(after_401) is WireFallbackReason.HTTP_401
+
+
+async def test_health_honours_unproxied_settings_when_global_settings_has_proxy(
+    profile: Path,
+    flow: _Flow,
+    wire_on: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1242(4): read_credits and health() use the passed Settings, not global settings."""
+    from gflow_cli.config import get_settings, reset_settings
+
+    monkeypatch.setenv("GFLOW_CLI_BROWSER_PROXY", "http://127.0.0.1:3128")
+    reset_settings()
+    unproxied = get_settings().model_copy(update={"browser_proxy": None, "wire_reads": True})
+
+    # `NO_PROXY` alone emits key "no" from urllib.request.getproxies() and is not a proxy.
+    monkeypatch.setattr(flow_wire, "getproxies", lambda: {"no": "localhost"})
+
+    result = await flow_wire.health(profile, unproxied)
+    assert result["status"] == "accepted"
+
+    flow_wire.reset_state()
+    info = await flow_wire.read_credits(profile, settings=unproxied)
+    assert info.credits == 42
+
+
+async def test_health_calls_session_recovered_before_probing(
+    profile: Path, flow: _Flow, wire_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1242(5): health() delegates mark/token reset to session_recovered."""
+    from gflow_cli.config import get_settings
+
+    calls: list[Path] = []
+    real = flow_wire.session_recovered
+
+    def spy(p: Path) -> None:
+        calls.append(p)
+        real(p)
+
+    monkeypatch.setattr(flow_wire, "session_recovered", spy)
+    off = get_settings().model_copy(update={"wire_reads": False})
+    assert (await flow_wire.health(profile, off))["status"] == "disabled"
+    assert calls == []
+
+    proxied = get_settings().model_copy(update={"browser_proxy": "http://127.0.0.1:3128"})
+    assert (await flow_wire.health(profile, proxied))["status"] == "proxy_configured"
+    assert calls == []
+
+    assert (await flow_wire.health(profile))["status"] == "accepted"
+    assert calls == [profile]
+
+
+async def test_no_proxy_env_does_not_hide_native_os_proxy(
+    profile: Path, flow: _Flow, wire_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1242 review: NO_PROXY alone must not bypass an active native OS proxy."""
+    import sys
+    import urllib.request
+
+    for name in [k for k in os.environ if k.lower().endswith("_proxy")]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "localhost")
+    monkeypatch.setattr(flow_wire, "getproxies", urllib.request.getproxies)
+    monkeypatch.setattr(flow_wire, "_native_os_proxies", _REAL_NATIVE_OS_PROXIES)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    os_proxies: dict[str, str] = {"https": "http://127.0.0.1:8888"}
+    monkeypatch.setattr(urllib.request, "getproxies_registry", lambda: os_proxies, raising=False)
+
+    assert await flow_wire.health(profile) == {"status": "proxy_configured", "build": None}
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_credits(profile)
+    assert _reason(exc) is WireFallbackReason.PROXY_CONFIGURED
+
+    os_proxies.clear()
+    assert (await flow_wire.health(profile))["status"] == "accepted"
+
+
+async def test_overlapping_failed_health_probe_does_not_undo_newer_recovery(
+    profile: Path, flow: _Flow, wire_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1242 review: an older failing health() probe must not restore a recovered mark."""
+    flow.shell = lambda _r: httpx.Response(200, text=_SIGNED_OUT_SHELL)
+    with pytest.raises(WireReadUnavailable):
+        await flow_wire.read_credits(profile)
+
+    probe_a_waiting = asyncio.Event()
+    release_probe_a = asyncio.Event()
+    calls = 0
+
+    async def fake_read_cookies(_p: Path) -> list[tuple[str, str]]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            probe_a_waiting.set()
+            await release_probe_a.wait()
+            raise CookieStoreUnreadable("locked")
+        return list(_FAKE_COOKIES)
+
+    monkeypatch.setattr(flow_wire, "_read_cookies", fake_read_cookies)
+    flow.shell = lambda _r: httpx.Response(200, text=_SHELL)
+
+    probe_a = asyncio.create_task(flow_wire.health(profile))
+    await probe_a_waiting.wait()
+
+    # Newer probe B succeeds while probe A is stuck reading cookies.
+    assert (await flow_wire.health(profile))["status"] == "accepted"
+
+    release_probe_a.set()
+    assert (await probe_a)["status"] == "store_unreadable"
+
+    # Recovery from probe B must remain active for subsequent credit reads.
+    assert profile not in flow_wire._signed_out  # pyright: ignore[reportPrivateUsage]
+    assert (await flow_wire.read_credits(profile)).credits == 42
+
+    # External session_recovered() while probe_c is stuck must NOT have probe_c restore stale mark.
+    flow_wire._mark_signed_out(profile, WireFallbackReason.SIGNED_OUT_SHELL)  # pyright: ignore[reportPrivateUsage]
+    probe_c_waiting = asyncio.Event()
+    release_probe_c = asyncio.Event()
+
+    async def stuck_then_fail(_p: Path) -> list[tuple[str, str]]:
+        probe_c_waiting.set()
+        await release_probe_c.wait()
+        raise CookieStoreUnreadable("locked")
+
+    monkeypatch.setattr(flow_wire, "_read_cookies", stuck_then_fail)
+    probe_c = asyncio.create_task(flow_wire.health(profile))
+    await probe_c_waiting.wait()
+    flow_wire.session_recovered(profile)
+    release_probe_c.set()
+    assert (await probe_c)["status"] == "store_unreadable"
+    assert flow_wire._active_signed_out(profile) is None  # pyright: ignore[reportPrivateUsage]
+
+    # Reverse interleaving: failed probe restores BEFORE in-flight accepted POST returns.
+    post_waiting = asyncio.Event()
+    release_post = asyncio.Event()
+    fail_cookie = asyncio.Event()
+    cookie_started = asyncio.Event()
+    call_idx = 0
+
+    async def staggered_cookies(_p: Path) -> list[tuple[str, str]]:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            cookie_started.set()
+            await fail_cookie.wait()
+            raise CookieStoreUnreadable("locked")
+        return list(_FAKE_COOKIES)
+
+    real_send = flow_wire._send  # pyright: ignore[reportPrivateUsage]
+
+    async def paused_send(client: httpx.AsyncClient, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            post_waiting.set()
+            await release_post.wait()
+        return await real_send(client, request)
+
+    flow_wire._mark_signed_out(profile, WireFallbackReason.SIGNED_OUT_SHELL)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(flow_wire, "_read_cookies", staggered_cookies)
+    monkeypatch.setattr(flow_wire, "_send", paused_send)
+    probe_d = asyncio.create_task(flow_wire.health(profile))
+    await cookie_started.wait()
+    reader_e = asyncio.create_task(flow_wire.read_credits(profile))
+    await post_waiting.wait()
+
+    # Probe D fails cookie read and restores _signed_out while reader_e's POST is in flight.
+    fail_cookie.set()
+    assert (await probe_d)["status"] == "store_unreadable"
+    assert flow_wire._active_signed_out(profile) is not None  # pyright: ignore[reportPrivateUsage]
+
+    # reader_e's accepted POST finishes and must clear the restored mark.
+    release_post.set()
+    assert (await reader_e).credits == 42
+    assert profile not in flow_wire._signed_out  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(flow_wire, "_send", real_send)
+    assert (await flow_wire.read_credits(profile)).credits == 42
+
+
+@pytest.mark.parametrize(
+    ("expected_status", "setup_kind"),
+    [
+        ("http_400", "status_400"),
+        ("http_error", "status_500"),
+        ("redirect", "status_302"),
+        ("unparseable", "bad_rpc_body"),
+    ],
+)
+async def test_health_does_not_restore_signed_out_on_flow_response_errors(
+    profile: Path,
+    flow: _Flow,
+    wire_on: None,
+    expected_status: str,
+    setup_kind: str,
+) -> None:
+    """Flow-answered failures (http_400/http_error/redirect/unparseable) never restore a mark."""
+    flow_wire._mark_signed_out(profile, WireFallbackReason.SIGNED_OUT_SHELL)  # pyright: ignore[reportPrivateUsage]
+    if setup_kind == "status_400":
+        flow.shell = lambda _r: httpx.Response(400)
+    elif setup_kind == "status_500":
+        flow.shell = lambda _r: httpx.Response(500)
+    elif setup_kind == "status_302":
+        flow.shell = lambda _r: httpx.Response(
+            302, headers={"location": "https://accounts.google.com/"}
+        )
+    elif setup_kind == "bad_rpc_body":
+        flow.rpc = lambda _r: httpx.Response(200, text="not-batchexecute")
+
+    result = await flow_wire.health(profile)
+    assert result["status"] == expected_status
+    assert flow_wire._active_signed_out(profile) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("expected_status", "failure_kind"),
+    [
+        ("store_unreadable", "store_unreadable"),
+        ("no_chrome_version", "no_chrome_version"),
+        ("proxy_configured", "proxy_configured"),
+        ("network", "network"),
+        ("disabled", "disabled"),
+        ("unexpected", "unexpected"),
+    ],
+)
+async def test_health_preserves_signed_out_across_all_pre_response_reasons(
+    profile: Path,
+    flow: _Flow,
+    wire_on: None,
+    monkeypatch: pytest.MonkeyPatch,
+    expected_status: str,
+    failure_kind: str,
+) -> None:
+    """All pre-response failure reasons preserve an existing active signed-out mark."""
+    from gflow_cli.config import get_settings
+
+    flow_wire._mark_signed_out(profile, WireFallbackReason.HTTP_401)  # pyright: ignore[reportPrivateUsage]
+    settings = get_settings()
+
+    if failure_kind == "store_unreadable":
+
+        async def _unreadable(_p: Path) -> list[tuple[str, str]]:
+            raise CookieStoreUnreadable("locked")
+
+        monkeypatch.setattr(flow_wire, "_read_cookies", _unreadable)
+    elif failure_kind == "no_chrome_version":
+        monkeypatch.setattr(flow_wire, "profile_last_version", lambda _p: None)
+    elif failure_kind == "proxy_configured":
+        settings = settings.model_copy(update={"browser_proxy": "http://127.0.0.1:3128"})
+    elif failure_kind == "network":
+
+        async def _boom(_c: httpx.AsyncClient, _r: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectTimeout("timed out")
+
+        monkeypatch.setattr(flow_wire, "_send", _boom)
+    elif failure_kind == "disabled":
+        settings = settings.model_copy(update={"wire_reads": False})
+    elif failure_kind == "unexpected":
+
+        async def _unexpected(*_a: object, **_k: object) -> object:
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(flow_wire, "read_credits", _unexpected)
+
+    result = await flow_wire.health(profile, settings=settings)
+    assert result["status"] == expected_status
+    active = flow_wire._active_signed_out(profile)  # pyright: ignore[reportPrivateUsage]
+    assert active is not None and active[1] is WireFallbackReason.HTTP_401
+
+
+# --- the project listing page (#1799): UpteDb, 100 rows a page, the token in slot 2 -------
+
+
+def _uptedb_reply(payload: object) -> str:
+    import json
+
+    inner = json.dumps(payload)
+    return ")]}'\n" + json.dumps([["wrb.fr", "UpteDb", inner, None, None, None, "generic"]]) + "\n"
+
+
+async def test_the_project_page_read_posts_uptedb_with_the_page_size_and_token(
+    profile: Path, flow: _Flow
+) -> None:
+    import json
+
+    page = [[["p1", ["Title one", None, [1]]]], "next-token"]
+    flow.rpc = lambda _r: httpx.Response(200, text=_uptedb_reply(page))
+
+    assert await flow_wire.read_project_page(profile, "tok") == page
+    post = flow.posts[0]
+    assert post.url.params["rpcids"] == "UpteDb"
+    from urllib.parse import parse_qs
+
+    f_req = json.loads(parse_qs(post.content.decode())["f.req"][0])
+    assert json.loads(f_req[0][0][1]) == ["projects/*", 100, "tok", None, None, None, [1]]
+
+
+async def test_a_project_page_reply_without_uptedb_is_unparseable(
+    profile: Path, flow: _Flow
+) -> None:
+    flow.rpc = lambda _r: httpx.Response(200, text=_REPLY)  # an nzlxg frame, not UpteDb
+
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_project_page(profile, None)
+    assert _reason(exc) is WireFallbackReason.UNPARSEABLE
+
+
+async def test_a_project_page_gets_a_longer_budget_than_a_credits_read(
+    profile: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flow answers a 100-row page in ~3 s, near the 5 s credits budget (#1799)."""
+    monkeypatch.setattr(flow_wire, "_TOTAL_S", 0.05)
+    monkeypatch.setattr(flow_wire, "_PROJECT_PAGE_TOTAL_S", 5.0)
+
+    async def _slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.2)
+        if request.method == "GET":
+            return httpx.Response(200, text=_SHELL)
+        rpcid = request.url.params["rpcids"]
+        text = _uptedb_reply([[], None]) if rpcid == "UpteDb" else _REPLY
+        return httpx.Response(200, text=text)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", functools.partial(real, transport=httpx.MockTransport(_slow))
+    )
+
+    assert await flow_wire.read_project_page(profile, None) == [[], None]
+    flow_wire.reset_state()
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_credits(profile)
+    assert _reason(exc) is WireFallbackReason.NETWORK
+
+
+def _slow_page_flow(monkeypatch: pytest.MonkeyPatch, cookie_s: float, http_s: float) -> None:
+    async def _slow_cookies(_p: Path) -> list[tuple[str, str]]:
+        await asyncio.sleep(cookie_s)
+        return list(_FAKE_COOKIES)
+
+    async def _slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(http_s)
+        if request.method == "GET":
+            return httpx.Response(200, text=_SHELL)
+        return httpx.Response(200, text=_uptedb_reply([[], None]))
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(flow_wire, "_read_cookies", _slow_cookies)
+    monkeypatch.setattr(
+        httpx, "AsyncClient", functools.partial(real, transport=httpx.MockTransport(_slow))
+    )
+
+
+async def test_a_project_page_budget_covers_the_cookie_read_and_the_http_work(
+    profile: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1821 review: a slow cookie read leaves the HTTP work only what remains of the budget."""
+    monkeypatch.setattr(flow_wire, "_PROJECT_PAGE_TOTAL_S", 0.6)
+    _slow_page_flow(monkeypatch, cookie_s=0.4, http_s=0.2)  # 0.4 + GET 0.2 + POST 0.2 > 0.6
+
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_project_page(profile, None)
+    assert _reason(exc) is WireFallbackReason.NETWORK
+
+
+async def test_a_cookie_read_past_the_page_budget_is_store_unreadable(
+    profile: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(flow_wire, "_PROJECT_PAGE_TOTAL_S", 0.1)
+    _slow_page_flow(monkeypatch, cookie_s=1.0, http_s=0.0)
+
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_project_page(profile, None)
+    assert _reason(exc) is WireFallbackReason.STORE_UNREADABLE
+
+
+def _uptedb_error(code: int) -> str:
+    import json
+
+    envelope = [["wrb.fr", "UpteDb", None, None, None, [code], "generic"]]
+    return ")]}'\n" + json.dumps(envelope) + "\n"
+
+
+async def test_an_in_band_rpc_error_on_a_project_page_is_a_refusal_not_unparseable(
+    profile: Path, flow: _Flow
+) -> None:
+    """Flow answered with a status code (3 is what an oversized page gets, #1799 spike)."""
+    flow.rpc = lambda _r: httpx.Response(200, text=_uptedb_error(3))
+
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_project_page(profile, None)
+    assert _reason(exc) is WireFallbackReason.RPC_ERROR
+
+
+async def test_an_in_band_throttle_code_on_a_project_page_is_a_rate_limit(
+    profile: Path, flow: _Flow
+) -> None:
+    """RESOURCE_EXHAUSTED (8) in-band is the same throttle an HTTP 429 is."""
+    flow.rpc = lambda _r: httpx.Response(200, text=_uptedb_error(8))
+
+    with pytest.raises(RateLimitError) as exc:
+        await flow_wire.read_project_page(profile, None)
+    assert exc.value.retry_after is not None
+
+
+async def test_an_in_band_throttle_holds_the_next_read_for_its_window(
+    profile: Path, flow: _Flow, clock: list[float]
+) -> None:
+    flow.rpc = lambda _r: httpx.Response(200, text=_uptedb_error(8))
+    with pytest.raises(RateLimitError):
+        await flow_wire.read_project_page(profile, None)
+    sent = len(flow.posts)
+
+    clock[0] += 2.0  # a second read inside the window: typed error, nothing sent
+    with pytest.raises(RateLimitError):
+        await flow_wire.read_project_page(profile, None)
+    assert len(flow.posts) == sent
+
+
+# --- one project's contents (#1815): Zzl0ze, the project page's own listing --------------
+
+_PROJECT = "515c6647-ffa3-4948-a26d-dbc7f124ebf1"
+
+
+def _zzl0ze_reply(payload: object) -> str:
+    import json
+
+    inner = json.dumps(payload)
+    return ")]}'\n" + json.dumps([["wrb.fr", "Zzl0ze", inner, None, None, None, "generic"]]) + "\n"
+
+
+async def test_the_project_contents_read_posts_zzl0ze_as_the_project_page_does(
+    profile: Path, flow: _Flow
+) -> None:
+    import json
+    from urllib.parse import parse_qs
+
+    contents = [None, [], [], None, None, None, None, [None, None, None, None, 1]]
+    flow.rpc = lambda _r: httpx.Response(200, text=_zzl0ze_reply(contents))
+
+    assert await flow_wire.read_project_contents(profile, _PROJECT) == contents
+    post = flow.posts[0]
+    assert post.url.params["rpcids"] == "Zzl0ze"
+    f_req = json.loads(parse_qs(post.content.decode())["f.req"][0])
+    assert json.loads(f_req[0][0][1]) == [f"projects/{_PROJECT}", None, None, None, [1]]
+
+
+async def test_a_not_found_contents_reply_carries_its_status_code(
+    profile: Path, flow: _Flow
+) -> None:
+    import json
+
+    error = json.dumps([["wrb.fr", "Zzl0ze", None, None, None, [5], "generic"]])
+    flow.rpc = lambda _r: httpx.Response(200, text=")]}'\n" + error + "\n")
+
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_project_contents(profile, _PROJECT)
+    assert _reason(exc) is WireFallbackReason.RPC_ERROR
+    assert exc.value.codes == (5,)
+
+
+async def test_a_project_id_that_is_not_a_uuid_is_never_sent(profile: Path, flow: _Flow) -> None:
+    with pytest.raises(ValueError, match="project id"):
+        await flow_wire.read_project_contents(profile, "p1/../x")
+    assert flow.posts == []
+
+
+# --- the video upscale's token-free reads (#1554): reply text, a budget sized for a GIF ------
+
+
+@pytest.mark.parametrize("rpcid", ["as29s", "QZasKb", "jwpduf", "Zzl0ze"])
+async def test_an_upscale_read_returns_the_whole_reply_text(
+    profile: Path, flow: _Flow, rpcid: str
+) -> None:
+    flow.rpc = lambda _r: httpx.Response(200, text="reply-body")
+
+    assert await flow_wire.read_text(profile, rpcid, ["wf"]) == "reply-body"
+    assert flow.posts[0].url.params["rpcids"] == rpcid
+
+
+async def test_an_upscale_read_outside_the_allow_list_is_refused(profile: Path) -> None:
+    with pytest.raises(ValueError, match="allow-list"):
+        await flow_wire.read_text(profile, "p0UkFb", [])
+
+
+@pytest.mark.parametrize(
+    ("rpcid", "budget"),
+    [
+        ("QZasKb", "_UPSCALE_GIF_TOTAL_S"),
+        ("as29s", "_UPSCALE_READ_TOTAL_S"),
+        ("jwpduf", "_UPSCALE_READ_TOTAL_S"),
+        ("Zzl0ze", "_UPSCALE_READ_TOTAL_S"),
+    ],
+)
+async def test_only_the_gif_read_gets_the_long_budget(
+    profile: Path, monkeypatch: pytest.MonkeyPatch, rpcid: str, budget: str
+) -> None:
+    """A ``QZasKb`` reply is the whole GIF (7.6 MB in 4.5 s measured); the others are small."""
+    seen: dict[str, object] = {}
+
+    async def _spy(_p: Path, rpcid: str, payload: object = None, **kw: object) -> object:
+        seen.update(kw)
+        return httpx.Response(200, text="x"), 0.0
+
+    monkeypatch.setattr(flow_wire, "_execute_direct_rpc", _spy)
+    await flow_wire.read_text(profile, rpcid, [None, "wf"])
+    assert seen["total_s"] == getattr(flow_wire, budget)
+    assert flow_wire._UPSCALE_READ_TOTAL_S < flow_wire._UPSCALE_GIF_TOTAL_S  # pyright: ignore[reportPrivateUsage]
+
+
+def _rpc_error(rpcid: str, code: int) -> str:
+    import json
+
+    envelope = [["wrb.fr", rpcid, None, None, None, [code], "generic"]]
+    return ")]}'\n" + json.dumps(envelope) + "\n"
+
+
+async def test_an_in_band_throttle_on_an_upscale_read_is_a_rate_limit(
+    profile: Path, flow: _Flow, clock: list[float]
+) -> None:
+    flow.rpc = lambda _r: httpx.Response(200, text=_rpc_error("jwpduf", 8))
+
+    with pytest.raises(RateLimitError) as exc:
+        await flow_wire.read_text(profile, "jwpduf", [None, None, [["wf"]]])
+    assert exc.value.route == "upscale_wire"
+    sent = len(flow.posts)
+    clock[0] += 2.0  # the next upscale read inside the window sends nothing
+    with pytest.raises(RateLimitError):
+        await flow_wire.read_text(profile, "as29s", ["wf"])
+    assert len(flow.posts) == sent
+
+
+async def test_an_error_frame_for_the_upscale_rpc_falls_back(profile: Path, flow: _Flow) -> None:
+    flow.rpc = lambda _r: httpx.Response(200, text=_rpc_error("as29s", 5))
+
+    with pytest.raises(WireReadUnavailable) as exc:
+        await flow_wire.read_text(profile, "as29s", ["wf"])
+    assert _reason(exc) is WireFallbackReason.RPC_ERROR
+
+
+async def test_an_error_frame_for_another_rpc_is_not_this_reads_failure(
+    profile: Path, flow: _Flow
+) -> None:
+    flow.rpc = lambda _r: httpx.Response(200, text=_rpc_error("nzlxg", 8))
+
+    assert "nzlxg" in await flow_wire.read_text(profile, "as29s", ["wf"])
+
+
+@pytest.mark.parametrize("throttled_first", ["as29s", "nzlxg"])
+async def test_upscale_and_credits_reads_keep_separate_throttle_windows(
+    profile: Path, flow: _Flow, throttled_first: str
+) -> None:
+    """A credits 429 does not hold an upscale read, nor an upscale 429 the credits read."""
+
+    def rpc(request: httpx.Request) -> httpx.Response:
+        if request.url.params["rpcids"] == throttled_first:
+            return httpx.Response(429)
+        return httpx.Response(200, text=_REPLY)
+
+    flow.rpc = rpc
+    with pytest.raises(RateLimitError) as exc:
+        if throttled_first == "as29s":
+            await flow_wire.read_text(profile, "as29s", ["wf"])
+        else:
+            await flow_wire.read_credits(profile)
+    assert exc.value.route == ("upscale_wire" if throttled_first == "as29s" else "credits_wire")
+
+    if throttled_first == "as29s":
+        await flow_wire.read_credits(profile)  # not held by the upscale window
+    else:
+        await flow_wire.read_text(profile, "as29s", ["wf"])

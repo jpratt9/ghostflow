@@ -279,6 +279,27 @@ async def test_submit_images_threads_aspect_prompt_label(
     assert driver.await_images.await_args.kwargs["aspect"] == expected_label
 
 
+@pytest.mark.asyncio
+async def test_agentic_driver_refuses_dropdown_only_image_aspect_pre_submit() -> None:
+    from gflow_cli.errors import EXIT_CODE_MAP, ConfigurationError
+
+    driver = AgenticFlowUiDriver()
+    driver.send_prompt = AsyncMock()  # type: ignore[method-assign]
+    req = _make_image_request(count=1, aspect=Aspect.PORTRAIT_FOUR_FIVE)
+    page = MagicMock()
+
+    with pytest.raises(ConfigurationError, match="4:5") as ei:
+        await driver.configure_image_settings(page, req)
+    assert EXIT_CODE_MAP[type(ei.value)] == 11
+    assert ei.value.charged == "no"
+    assert ei.value.retryable is False
+
+    with pytest.raises(ConfigurationError, match="4:5") as ei2:
+        await driver.submit_images(page, req, expected_count=1)
+    assert ei2.value.charged == "no"
+    driver.send_prompt.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # _enforce_image_count_via_settings_panel — issue #313 fallback (reworked)
 # ---------------------------------------------------------------------------
@@ -375,7 +396,7 @@ async def test_enforce_count_opens_panel_clicks_and_saves() -> None:
             new=AsyncMock(return_value=False),
         ),
         patch(
-            "gflow_cli.api.transports.ui_automation._count_tabs_locator",
+            "gflow_cli.api.transports._ui_settings._count_tabs_locator",
             return_value=tabs,
         ),
     ):
@@ -398,7 +419,7 @@ async def test_enforce_count_skips_click_and_save_when_already_correct() -> None
             new=AsyncMock(return_value=False),
         ),
         patch(
-            "gflow_cli.api.transports.ui_automation._count_tabs_locator",
+            "gflow_cli.api.transports._ui_settings._count_tabs_locator",
             return_value=tabs,
         ),
     ):
@@ -421,7 +442,7 @@ async def test_enforce_count_does_not_reopen_already_open_panel() -> None:
             new=AsyncMock(return_value=True),
         ),
         patch(
-            "gflow_cli.api.transports.ui_automation._count_tabs_locator",
+            "gflow_cli.api.transports._ui_settings._count_tabs_locator",
             return_value=tabs,
         ),
     ):
@@ -439,7 +460,7 @@ async def test_enforce_count_closes_panel_on_target_not_found() -> None:
             new=AsyncMock(return_value=False),
         ),
         patch(
-            "gflow_cli.api.transports.ui_automation._count_tabs_locator",
+            "gflow_cli.api.transports._ui_settings._count_tabs_locator",
             return_value=tabs,
         ),
     ):
@@ -459,7 +480,7 @@ async def test_enforce_count_closes_panel_when_click_never_converges() -> None:
             new=AsyncMock(return_value=False),
         ),
         patch(
-            "gflow_cli.api.transports.ui_automation._count_tabs_locator",
+            "gflow_cli.api.transports._ui_settings._count_tabs_locator",
             return_value=tabs,
         ),
     ):
@@ -480,7 +501,7 @@ async def test_enforce_count_closes_panel_when_save_not_found() -> None:
             new=AsyncMock(return_value=False),
         ),
         patch(
-            "gflow_cli.api.transports.ui_automation._count_tabs_locator",
+            "gflow_cli.api.transports._ui_settings._count_tabs_locator",
             return_value=tabs,
         ),
     ):
@@ -515,7 +536,7 @@ async def test_enforce_count_swallows_exceptions_and_still_closes_panel() -> Non
             new=AsyncMock(return_value=False),
         ),
         patch(
-            "gflow_cli.api.transports.ui_automation._count_tabs_locator",
+            "gflow_cli.api.transports._ui_settings._count_tabs_locator",
             return_value=tabs,
         ),
     ):

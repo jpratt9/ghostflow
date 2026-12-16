@@ -28,7 +28,7 @@ import structlog
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.transports import migrated_composer as mc
 from gflow_cli.config import reset_settings
-from gflow_cli.errors import RpcResponseUnavailableError, is_retryable
+from gflow_cli.errors import RpcResponseUnavailableError, UiSelectorDriftError, is_retryable
 from gflow_cli.json_output import exit_code_for
 
 pytestmark = [pytest.mark.e2e, pytest.mark.e2e_auth]
@@ -50,12 +50,26 @@ def _opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_settings()
 
 
+# A transparent layer above the whole page: the FAB stays visible, the click cannot land.
+_COVER_JS = """
+setInterval(() => {
+  if (!document.body || document.getElementById('e2e-cover')) return;
+  const d = document.createElement('div');
+  d.id = 'e2e-cover';
+  d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:transparent';
+  document.body.appendChild(d);
+}, 100);
+"""
+
+
 def _title() -> str:
     return f"e2e-1037-{uuid.uuid4().hex[:6]}"
 
 
 async def _project_ids(page: Any) -> set[str]:
     await page.goto(mc.MIGRATED_ROOT_URL, wait_until="domcontentloaded", timeout=90_000)
+    await page.locator(mc.PROJECTS_HOME_READY).first.wait_for(state="visible", timeout=60_000)
+    await mc.select_projects_tab(page, timeout_s=60)  # the home opens on the tab Flow last showed
     await page.locator(mc.NEW_PROJECT_BUTTON).first.wait_for(state="visible", timeout=60_000)
     await page.wait_for_timeout(4000)  # the grid fills after the FAB renders
     return set(await page.evaluate(_IDS_JS))
@@ -152,3 +166,77 @@ async def test_no_reply_and_no_navigation_is_outcome_unknown_not_retryable(
         assert len(await _project_ids(page) - before) == 1  # made, though gflow never saw it
     finally:
         client._checkin_page(page)  # noqa: SLF001
+
+
+async def test_a_covered_new_project_button_is_drift_and_creates_nothing(
+    client: FlowApiClient,
+) -> None:
+    """The first telemetry week's top crash: the FAB renders but something covers it, so
+    the click times out. No create request left the page, so nothing was made: exit 23,
+    charged nothing. A fresh page carries the cover and is closed, so no pooled page does."""
+    assert client._context is not None  # noqa: SLF001
+    page = await client._context.new_page()  # noqa: SLF001
+    try:
+        before = await _project_ids(page)
+        await page.add_init_script(_COVER_JS)
+
+        with pytest.raises(UiSelectorDriftError, match="new-project button") as exc:
+            await mc.create_project(page, _title(), timeout_s=30.0)
+
+        assert exit_code_for(exc.value) == 23
+        assert exc.value.charged == "no"
+        assert "it is covered by div" in str(exc.value)  # #1557: the occluder is named
+    finally:
+        await page.close()
+    page = await client._checkout_page()  # noqa: SLF001
+    try:
+        assert await _project_ids(page) == before  # the witness: no project was made
+    finally:
+        client._checkin_page(page)  # noqa: SLF001
+
+
+# #1557: Flow's bonus-credit promo rendered AFTER the page settled and its backdrop took the
+# Create click. The promotion is time-limited, so this stands in for it: a backdrop over the
+# whole page and a `flow-g1-promo-dialog` with a `button.close-button` that removes both,
+# added after a delay on the projects page only.
+_PROMO_JS = """
+const tick = setInterval(() => {
+  if (!document.body || location.pathname.includes('/project/')) return;
+  if (!document.querySelector(
+      "flow-projects-grid button:has(mat-icon), flow-projects-page button:has(mat-icon)")) return;
+  clearInterval(tick);
+  const back = document.createElement('div');
+  back.style.cssText = 'position:fixed;inset:0;z-index:2147483646;background:transparent';
+  const dialog = document.createElement('flow-g1-promo-dialog');
+  dialog.style.cssText = 'position:fixed;top:40%;left:40%;z-index:2147483647;display:block';
+  const close = document.createElement('button');
+  close.className = 'close-button';
+  close.textContent = 'x';
+  close.onclick = () => { back.remove(); dialog.remove(); };
+  dialog.appendChild(close);
+  document.body.append(back, dialog);
+}, 50);
+"""
+
+
+async def test_a_late_promo_dialog_over_the_page_is_closed_and_the_project_is_created(
+    client: FlowApiClient, install_log_capture: structlog.testing.LogCapture
+) -> None:
+    """A stand-in promo appears over the new-project button after the page settles. The
+    locator handler closes it, and the create goes through (one empty project is made)."""
+    assert client._context is not None  # noqa: SLF001
+    page = await client._context.new_page()  # noqa: SLF001
+    try:
+        before = await _project_ids(page)
+        await page.add_init_script(_PROMO_JS)
+        title = _title()
+
+        info = await mc.create_project(page, title, timeout_s=60.0)
+
+        assert mc.UUID_RE.fullmatch(info.project_id), info
+        assert info.title == title
+        events = [e["event"] for e in install_log_capture.entries]
+        assert "migrated.promo_dismissed" in events, events
+        assert await _project_ids(page) - before == {info.project_id}
+    finally:
+        await page.close()

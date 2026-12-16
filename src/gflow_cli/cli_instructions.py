@@ -14,6 +14,7 @@ See ``docs/INSTRUCTIONS.md`` for the approved spec this module implements.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tomllib
 from dataclasses import replace
@@ -26,16 +27,21 @@ from rich.table import Table
 
 from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
+    OutputFormat,
     _make_provider_dir,
     _resolve_profile,
     _validate_project_id,
+    output_format_option,
     run_with_handlers,
+    spends_credits,
 )
+from gflow_cli.api._flow_workspace import require_labs_instructions
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.image import AgentInstruction
 from gflow_cli.api.transports import transport_choices
 from gflow_cli.api.video import is_media_uuid
-from gflow_cli.config import get_settings
+from gflow_cli.errors import free_read
+from gflow_cli.services.provider_media import refuse_provider_media
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -83,14 +89,14 @@ def _common_options(func: Callable[..., Any]) -> Callable[..., Any]:
     )(func)
 
 
-def _prepare(profile: str | None) -> tuple[Path, bool]:
-    """Resolve the active profile to its provider dir + headless flag.
+def _prepare(profile: str | None) -> Path:
+    """Resolve the active profile to its provider dir.
 
     Mirrors the profile/auth bootstrap every ``cli_image`` command runs before
     opening a client. Exits 2 (via the shared helpers) when no session exists.
     """
     provider_dir = _make_provider_dir(_resolve_profile(profile))
-    return provider_dir, get_settings().headless
+    return provider_dir
 
 
 def _fail(message: str) -> NoReturn:
@@ -156,6 +162,7 @@ async def classify_refs(
     char_ids: list[str] = []
     for ref in refs:
         if is_media_uuid(ref):
+            refuse_provider_media([ref], route="instructions")
             image_ids.append(ref)
             continue
         try:
@@ -171,6 +178,20 @@ async def classify_refs(
         else:
             char_ids.append(ref)
     return image_ids, char_ids
+
+
+def refuse_provider_refs(*ref_lists: object) -> None:
+    """Refuse Gemini media ids among refs; call before any Flow client or upload.
+
+    A value that is not a list is skipped: each caller reports that shape itself.
+    """
+    refs = [
+        str(ref)
+        for values in ref_lists
+        if isinstance(values, (list, tuple))
+        for ref in cast("list[Any]", values)
+    ]
+    refuse_provider_media([ref for ref in refs if is_media_uuid(ref)], route="instructions")
 
 
 def _select(brief: ProjectBrief, *, title: str | None, card_id: str | None) -> AgentInstruction:
@@ -218,6 +239,7 @@ def instructions() -> None:
 # ---------------------------------------------------------------------------
 
 
+@spends_credits(False)
 @instructions.command(
     "add",
     short_help="Add a persistent instruction card to a project's brief.",
@@ -259,11 +281,13 @@ def add(
     transport: str | None,
 ) -> None:
     """Add an instruction card TITLE to the project's brief."""
-    provider_dir, headless = _prepare(profile)
+    run_with_handlers(
+        lambda: asyncio.to_thread(refuse_provider_refs, refs), cli_command="instructions add"
+    )
+    provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_add(
             profile_dir=provider_dir,
-            headless=headless,
             transport=transport,
             project_id=project_id,
             title=title,
@@ -278,7 +302,6 @@ def add(
 async def _run_add(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     project_id: str,
     title: str,
@@ -286,9 +309,7 @@ async def _run_add(
     refs: tuple[str, ...],
     disabled: bool,
 ) -> None:
-    async with FlowApiClient(
-        profile_dir=profile_dir, headless=headless, transport=transport
-    ) as client:
+    async with FlowApiClient(profile_dir=profile_dir, transport=transport) as client:
         brief = await client.get_agent_info(project_id)
         image_ids, char_ids = await classify_refs(client, project_id, refs)
         card = build_card(
@@ -313,52 +334,53 @@ async def _run_add(
 # ---------------------------------------------------------------------------
 
 
+@spends_credits(False)
 @instructions.command(
     "list",
     short_help="List a project's instruction cards.",
     help="List a project's Agent-Mode brief cards (reads the live server brief).",
 )
 @_common_options
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Emit a machine-readable JSON result instead of a Rich table.",
-)
+@output_format_option(help="Output format (json|table|id).")
 def list_cards(
     project_id: str,
     profile: str | None,
     transport: str | None,
     as_json: bool,
+    output_format: str = "table",
 ) -> None:
     """List the instruction cards on the project's brief."""
-    provider_dir, headless = _prepare(profile)
+    provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_list(
             profile_dir=provider_dir,
-            headless=headless,
             transport=transport,
             project_id=project_id,
             as_json=as_json,
+            output_format=output_format,
         ),
         cli_command="instructions list",
         as_json=as_json,
+        output_format=output_format,
     )
 
 
 async def _run_list(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     project_id: str,
     as_json: bool,
+    output_format: str = "table",
 ) -> None:
-    async with FlowApiClient(
-        profile_dir=profile_dir, headless=headless, transport=transport
-    ) as client:
-        brief = await client.get_agent_info(project_id)
-    if as_json:
+    async with FlowApiClient(profile_dir=profile_dir, transport=transport) as client:
+        with free_read():
+            brief = await client.get_agent_info(project_id)
+    if output_format == OutputFormat.ID.value:
+        for c in brief.cards:
+            click.echo(c.id)
+        return
+    if as_json or output_format == OutputFormat.JSON.value:
         json_output.emit(_brief_payload(project_id, brief))
     else:
         _render_brief_table(project_id, brief)
@@ -371,17 +393,7 @@ def _brief_payload(project_id: str, brief: ProjectBrief) -> dict[str, Any]:
         "command": "instructions list",
         "project_id": project_id,
         "enabled": brief.enabled,
-        "cards": [
-            {
-                "id": c.id,
-                "title": c.resolved_title(),
-                "enabled": c.enabled,
-                "text": c.text,
-                "image_media_ids": list(c.image_media_ids),
-                "character_ids": list(c.character_ids),
-            }
-            for c in brief.cards
-        ],
+        "cards": [c.as_card() for c in brief.cards],
     }
 
 
@@ -425,6 +437,7 @@ def _selector_options(func: Callable[..., Any]) -> Callable[..., Any]:
     return click.argument("title", required=False)(func)
 
 
+@spends_credits(False)
 @instructions.command(
     "enable",
     short_help="Enable an instruction card (by title or --id).",
@@ -441,11 +454,10 @@ def enable(
 ) -> None:
     """Enable the card selected by TITLE or --id."""
     _require_one_selector(title, card_id)
-    provider_dir, headless = _prepare(profile)
+    provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_set_enabled(
             profile_dir=provider_dir,
-            headless=headless,
             transport=transport,
             project_id=project_id,
             title=title,
@@ -456,6 +468,7 @@ def enable(
     )
 
 
+@spends_credits(False)
 @instructions.command(
     "disable",
     short_help="Disable an instruction card (by title or --id).",
@@ -472,11 +485,10 @@ def disable(
 ) -> None:
     """Disable the card selected by TITLE or --id."""
     _require_one_selector(title, card_id)
-    provider_dir, headless = _prepare(profile)
+    provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_set_enabled(
             profile_dir=provider_dir,
-            headless=headless,
             transport=transport,
             project_id=project_id,
             title=title,
@@ -490,16 +502,13 @@ def disable(
 async def _run_set_enabled(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     project_id: str,
     title: str | None,
     card_id: str | None,
     enabled: bool,
 ) -> None:
-    async with FlowApiClient(
-        profile_dir=profile_dir, headless=headless, transport=transport
-    ) as client:
+    async with FlowApiClient(profile_dir=profile_dir, transport=transport) as client:
         brief = await client.get_agent_info(project_id)
         card = _select(brief, title=title, card_id=card_id)
         # Replace the target in place (preserving its id) and PATCH the FULL set;
@@ -516,6 +525,7 @@ async def _run_set_enabled(
 # ---------------------------------------------------------------------------
 
 
+@spends_credits(False)
 @instructions.command(
     "rm",
     short_help="Remove an instruction card (by title or --id).",
@@ -532,11 +542,10 @@ def rm(
 ) -> None:
     """Remove the card selected by TITLE or --id."""
     _require_one_selector(title, card_id)
-    provider_dir, headless = _prepare(profile)
+    provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_rm(
             profile_dir=provider_dir,
-            headless=headless,
             transport=transport,
             project_id=project_id,
             title=title,
@@ -549,15 +558,12 @@ def rm(
 async def _run_rm(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     project_id: str,
     title: str | None,
     card_id: str | None,
 ) -> None:
-    async with FlowApiClient(
-        profile_dir=profile_dir, headless=headless, transport=transport
-    ) as client:
+    async with FlowApiClient(profile_dir=profile_dir, transport=transport) as client:
         brief = await client.get_agent_info(project_id)
         card = _select(brief, title=title, card_id=card_id)
         # Drop the target; send the remaining set (possibly empty -> clears it).
@@ -571,6 +577,7 @@ async def _run_rm(
 # ---------------------------------------------------------------------------
 
 
+@spends_credits(False)
 @instructions.command(
     "apply",
     short_help="Declaratively full-sync a project's brief from a TOML/JSON file.",
@@ -598,11 +605,14 @@ def apply(
 ) -> None:
     """Full-sync the project's brief from FILE (TOML or JSON)."""
     entries = _load_apply_file(file)
-    provider_dir, headless = _prepare(profile)
+    run_with_handlers(
+        lambda: asyncio.to_thread(refuse_provider_refs, *(e.get("ref") for e in entries)),
+        cli_command="instructions apply",
+    )
+    provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_apply(
             profile_dir=provider_dir,
-            headless=headless,
             transport=transport,
             project_id=project_id,
             entries=entries,
@@ -651,14 +661,13 @@ def _load_apply_file(path: Path) -> list[dict[str, Any]]:
 async def _run_apply(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     project_id: str,
     entries: list[dict[str, Any]],
 ) -> None:
-    async with FlowApiClient(
-        profile_dir=profile_dir, headless=headless, transport=transport
-    ) as client:
+    async with FlowApiClient(profile_dir=profile_dir, transport=transport) as client:
+        # Before the uploads below; the other commands refuse inside the API call (#1812).
+        require_labs_instructions(client, route="agentInfo")
         cards = await _cards_from_entries(client, project_id, entries)
         # Full replace: the file is the declarative source of truth for the brief.
         await client.patch_agent_info(project_id, enabled=True, cards=cards)
@@ -693,6 +702,7 @@ async def _cards_from_entries(
 # ---------------------------------------------------------------------------
 
 
+@spends_credits(False)
 @instructions.command(
     "toggle-mode",
     short_help="Turn the project's brief master switch on or off.",
@@ -718,11 +728,10 @@ def toggle_mode(
     if enable_mode is None:
         msg = "Provide --on or --off."
         raise click.UsageError(msg)
-    provider_dir, headless = _prepare(profile)
+    provider_dir = _prepare(profile)
     run_with_handlers(
         lambda: _run_toggle_mode(
             profile_dir=provider_dir,
-            headless=headless,
             transport=transport,
             project_id=project_id,
             enable_mode=enable_mode,
@@ -734,14 +743,11 @@ def toggle_mode(
 async def _run_toggle_mode(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     project_id: str,
     enable_mode: bool,
 ) -> None:
-    async with FlowApiClient(
-        profile_dir=profile_dir, headless=headless, transport=transport
-    ) as client:
+    async with FlowApiClient(profile_dir=profile_dir, transport=transport) as client:
         # Master switch only — cards are left untouched (no cards= mask sent).
         await client.patch_agent_info(project_id, enabled=enable_mode)
     state = "on" if enable_mode else "off"

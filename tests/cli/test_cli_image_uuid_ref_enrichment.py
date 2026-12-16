@@ -33,6 +33,8 @@ from gflow_cli.errors import DataStoreError
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from gflow_cli.refresh_resolver import RefreshResolver
+
 _UUID = "5a80906f-31cc-4a87-9782-95f14bb165ce"
 
 
@@ -186,20 +188,21 @@ class TestEnrichUuidRef:
 
         assert enriched == ImageRef(name=_UUID)
 
-    def test_video_asset_leaves_image_ref_untouched(
+    def test_video_asset_is_refused_before_any_submit(
         self, patch_asset: Callable[[object], None], tmp_path: Path
     ) -> None:
-        """A UUID is not intrinsically an image UUID; never feed a cataloged
-        video file into the I2I picker/upload path."""
+        """A UUID is not intrinsically an image UUID. A catalogued clip left untouched would
+        go direct as an out-of-project image reference, a billed submit (#933): refuse it."""
+        import click
+
         from gflow_cli.cli_image import _enrich_uuid_refs
 
         local = tmp_path / f"{_UUID}.mp4"
         local.write_bytes(b"video")
         patch_asset(_asset(local_path=local, kind=AssetKind.VIDEO))
 
-        enriched = _enrich_uuid_refs([ImageRef(name=_UUID)], "ffroliva")[0]
-
-        assert enriched == ImageRef(name=_UUID)
+        with pytest.raises(click.UsageError, match="video"):
+            _enrich_uuid_refs([ImageRef(name=_UUID)], "ffroliva")
 
     def test_catalog_failure_is_best_effort(self, patch_asset: Callable[[object], None]) -> None:
         """Enrichment is an optimization: a broken/locked catalog must never
@@ -350,7 +353,7 @@ class TestBuildNameResolver:
         prompt_mode: str = "store",
         project_id: str | None = "project-1",
         calls: list[str] | None = None,
-    ) -> Callable[[str], str | None] | None:
+    ) -> RefreshResolver | None:
         from gflow_cli.cli_image import _build_name_resolver
 
         def _fetch(pid: str) -> object:
@@ -383,6 +386,27 @@ class TestBuildNameResolver:
         assert resolver(media_id) == "Rusty gate at dawn"
         assert fetches == ["project-1"]
         assert repo.writes == [("ffroliva", media_id, "Rusty gate at dawn", "refresh")]
+
+    def test_heal_writes_a_page_caption_through_without_a_listing_fetch(self) -> None:
+        """flow.google.com (#546): the composer reads the caption on its own page, where the
+        labs listing is retired, and hands it to ``heal``; the catalog is written with
+        ``source="refresh"`` and nothing is fetched."""
+        fetches: list[str] = []
+        repo = _RecordingRepo()
+        resolver = self._resolver_for({}, repo, calls=fetches)
+
+        assert resolver is not None
+        resolver.heal("media-1", "Rusty gate at dawn")
+        assert repo.writes == [("ffroliva", "media-1", "Rusty gate at dawn", "refresh")]
+        assert fetches == []
+
+    def test_heal_in_redacted_mode_writes_nothing(self) -> None:
+        repo = _RecordingRepo()
+        resolver = self._resolver_for({}, repo, prompt_mode="redacted")
+
+        assert resolver is not None
+        resolver.heal("media-1", "Rusty gate at dawn")
+        assert repo.writes == []
 
     def test_no_project_id_builds_no_resolver(self) -> None:
         """Condition (a): without a project id there is no listing to consult
@@ -486,10 +510,11 @@ class TestEnrichUuidRefTargetProject:
         assert enriched.in_project is False
 
     def test_video_asset_is_never_marked(self, patch_asset: Callable[[object], None]) -> None:
+        import click
+
         from gflow_cli.cli_image import _enrich_uuid_refs
 
         patch_asset(_asset(local_path=None, kind=AssetKind.VIDEO, flow_project_id=_PROJECT))
 
-        enriched = _enrich_uuid_refs([ImageRef(name=_UUID)], "ffroliva", project_id=_PROJECT)[0]
-
-        assert enriched == ImageRef(name=_UUID)
+        with pytest.raises(click.UsageError):
+            _enrich_uuid_refs([ImageRef(name=_UUID)], "ffroliva", project_id=_PROJECT)

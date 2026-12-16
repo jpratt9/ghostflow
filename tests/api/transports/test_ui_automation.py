@@ -245,6 +245,33 @@ class TestSetup:
                 await t.teardown()
 
     @pytest.mark.asyncio
+    async def test_locale_set_in_a_dotenv_file_reaches_the_launch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1726: GFLOW_CLI_LOCALE in ./.env (not the environment) sets the browser locale."""
+        from gflow_cli.config import reset_settings
+
+        monkeypatch.delenv("GFLOW_CLI_LOCALE", raising=False)
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        (cwd / ".env").write_text("GFLOW_CLI_LOCALE=pt-BR\n", encoding="utf-8")
+        monkeypatch.chdir(cwd)
+        reset_settings()
+        t = UiAutomationTransport()
+        pw_cm, fake_pw = _make_fake_playwright(_make_fake_context(pages=[]))
+        with patch(
+            "gflow_cli.api.transports.ui_automation.async_playwright",
+            return_value=pw_cm,
+        ):
+            try:
+                await t.setup(tmp_path / "profile")
+                call_kwargs = fake_pw.chromium.launch_persistent_context.call_args.kwargs
+                assert call_kwargs.get("locale") == "pt-BR"
+            finally:
+                await t.teardown()
+                reset_settings()
+
+    @pytest.mark.asyncio
     async def test_own_context_acquires_and_releases_profile_lease(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -374,140 +401,6 @@ class TestSetup:
                 assert t._setup_done is True  # type: ignore[attr-defined]
             finally:
                 await t.teardown()
-
-
-# ---------------------------------------------------------------------------
-# Unit 3.3 — _check_logged_in(page)
-# ---------------------------------------------------------------------------
-
-
-def _make_page(
-    *,
-    url: str,
-    signin_count: int = 0,
-    raise_on_count: bool = False,
-) -> MagicMock:
-    """Build a fake Page with the given URL and sign-in button count."""
-    page = MagicMock()
-    page.url = url
-    locator = MagicMock()
-    if raise_on_count:
-        locator.count = AsyncMock(side_effect=RuntimeError("locator failed"))
-    else:
-        locator.count = AsyncMock(return_value=signin_count)
-    page.locator = MagicMock(return_value=locator)
-    return page
-
-
-class TestCheckLoggedIn:
-    """_check_logged_in URL-gates + negates on sign-in CTA presence (pattern G13).
-
-    Authenticated when (a) we're on a labs.google/.../flow URL, (b) not on
-    accounts.google.com, and (c) no top-level Sign-in button is visible.
-    """
-
-    @pytest.mark.asyncio
-    async def test_returns_false_when_on_accounts_google_com(self) -> None:
-        t = UiAutomationTransport()
-        page = _make_page(url="https://accounts.google.com/v3/signin/identifier")
-        assert await t._check_logged_in(page) is False  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_returns_false_when_not_on_flow(self) -> None:
-        """Any URL outside labs.google/.../flow is treated as unauthenticated."""
-        t = UiAutomationTransport()
-        page = _make_page(url="https://example.com/")
-        assert await t._check_logged_in(page) is False  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_returns_true_when_in_project_editor(self) -> None:
-        """A /project/<uuid> URL means we're already in the editor."""
-        t = UiAutomationTransport()
-        page = _make_page(
-            url="https://labs.google/fx/tools/flow/project/abc-123",
-            signin_count=99,  # ignored — /project/ short-circuits.
-        )
-        assert await t._check_logged_in(page) is True  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_returns_true_on_flow_gallery_without_signin_button(self) -> None:
-        t = UiAutomationTransport()
-        page = _make_page(
-            url="https://labs.google/fx/tools/flow?hl=en",
-            signin_count=0,
-        )
-        assert await t._check_logged_in(page) is True  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_returns_false_on_flow_landing_with_signin_button(self) -> None:
-        t = UiAutomationTransport()
-        page = _make_page(
-            url="https://labs.google/fx/tools/flow",
-            signin_count=1,
-        )
-        assert await t._check_logged_in(page) is False  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_locator_failure_treats_as_no_signin_button(self) -> None:
-        """Defensive: if locator.count() raises (DOM transient), treat as 0
-        — the URL gate already established Flow context."""
-        t = UiAutomationTransport()
-        page = _make_page(
-            url="https://labs.google/fx/tools/flow?hl=en",
-            raise_on_count=True,
-        )
-        assert await t._check_logged_in(page) is True  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_returns_true_for_localized_flow_paths(self) -> None:
-        """`/fx/pt/tools/flow` (Portuguese) and other locale variants still
-        satisfy the labs.google + /flow gate."""
-        t = UiAutomationTransport()
-        page = _make_page(
-            url="https://labs.google/fx/pt/tools/flow",
-            signin_count=0,
-        )
-        assert await t._check_logged_in(page) is True  # type: ignore[attr-defined]
-
-    # --- #639: Flow's migration to flow.google.com ---------------------------
-
-    @pytest.mark.asyncio
-    async def test_returns_true_in_project_editor_on_migrated_host(self) -> None:
-        """A migrated load is a VALID authenticated session. The old gate hard-
-        required `labs.google` in the URL, so it reported a logged-in user as
-        logged out and drove a pointless re-auth (#639)."""
-        t = UiAutomationTransport()
-        page = _make_page(
-            url="https://flow.google.com/project/abc-123",
-            signin_count=99,  # ignored — /project/ short-circuits.
-        )
-        assert await t._check_logged_in(page) is True  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_returns_true_on_migrated_host_without_signin_button(self) -> None:
-        t = UiAutomationTransport()
-        page = _make_page(url="https://flow.google.com/", signin_count=0)
-        assert await t._check_logged_in(page) is True  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_returns_false_on_migrated_host_with_signin_button(self) -> None:
-        t = UiAutomationTransport()
-        page = _make_page(url="https://flow.google.com/", signin_count=1)
-        assert await t._check_logged_in(page) is False  # type: ignore[attr-defined]
-
-    @pytest.mark.asyncio
-    async def test_rejects_flow_host_smuggled_into_a_foreign_url(self) -> None:
-        """Security: the gate was a SUBSTRING match, so a URL merely CONTAINING
-        `labs.google` and `/flow` passed it. The host is now parsed and matched
-        exactly."""
-        t = UiAutomationTransport()
-        for url in (
-            "https://evil.example/?next=labs.google/fx/tools/flow",
-            "https://labs.google.evil.example/fx/tools/flow",
-            "https://flow.google.com.evil.example/project/x",
-        ):
-            page = _make_page(url=url, signin_count=0)
-            assert await t._check_logged_in(page) is False, url  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -1859,6 +1752,16 @@ class TestDismissBlockingOverlays:
         page.keyboard.press.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_persistent_overlay_drift_is_pre_submit(self) -> None:
+        transport = UiAutomationTransport()
+        transport._overlay_blocks_page = AsyncMock(side_effect=[True, True, True])  # type: ignore[attr-defined]
+        transport._dismiss_blocking_overlays = AsyncMock(return_value=True)  # type: ignore[attr-defined]
+        page = MagicMock(url="https://labs.google/fx/tools/flow/project/p1")
+        with pytest.raises(UiSelectorDriftError) as info:
+            await transport._require_unblocked(page, None, epoch="before-submit")  # type: ignore[attr-defined]
+        assert info.value.charged == "no"  # #1336: overlay guard precedes generation submit
+
+    @pytest.mark.asyncio
     async def test_iframe_with_close_button_clicks_and_returns_true(self) -> None:
         """A changelog iframe + visible close button → close button clicked
         (force=True) and True returned."""
@@ -2572,7 +2475,13 @@ class TestSelectorLocaleInvariance:
         """Every model entry in IMAGE_MODEL_OPTION_SELECTORS must be a non-empty tuple."""
         from gflow_cli.api.image import Model
 
-        for model in (Model.NARWHAL, Model.GEM_PIX_2, Model.HARBOR_SEAL, Model.IMAGEN_3_5):
+        for model in (
+            Model.NARWHAL,
+            Model.GEM_PIX_2,
+            Model.HARBOR_SEAL,
+            Model.BELUGA_THINKING_MED,
+            Model.IMAGEN_3_5,
+        ):
             sels = IMAGE_MODEL_OPTION_SELECTORS.get(model)
             assert sels is not None, f"Missing entry for {model!r}"
             assert isinstance(sels, tuple), f"Entry for {model!r} must be a tuple, got {type(sels)}"
@@ -2589,7 +2498,13 @@ class TestSelectorLocaleInvariance:
         """All image models must have selector entries."""
         from gflow_cli.api.image import Model
 
-        for model in (Model.NARWHAL, Model.GEM_PIX_2, Model.HARBOR_SEAL, Model.IMAGEN_3_5):
+        for model in (
+            Model.NARWHAL,
+            Model.GEM_PIX_2,
+            Model.HARBOR_SEAL,
+            Model.BELUGA_THINKING_MED,
+            Model.IMAGEN_3_5,
+        ):
             assert model in IMAGE_MODEL_OPTION_SELECTORS, (
                 f"{model!r} missing from IMAGE_MODEL_OPTION_SELECTORS"
             )
@@ -2604,11 +2519,33 @@ class TestSelectorLocaleInvariance:
         """
         import inspect
 
-        from gflow_cli.api.transports import ui_automation
+        from gflow_cli.api.transports import (
+            _ui_capture,
+            _ui_character,
+            _ui_common,
+            _ui_image,
+            _ui_navigation,
+            _ui_prompt,
+            _ui_session,
+            _ui_settings,
+            ui_automation,
+        )
 
+        modules = (
+            ui_automation,
+            _ui_capture,
+            _ui_character,
+            _ui_common,
+            _ui_image,
+            _ui_navigation,
+            _ui_prompt,
+            _ui_session,
+            _ui_settings,
+        )
         non_comment_lines = [
             line
-            for line in inspect.getsource(ui_automation).splitlines()
+            for mod in modules
+            for line in inspect.getsource(mod).splitlines()
             if not line.lstrip().startswith("#")
         ]
         assert "--lang=en-US" not in "\n".join(non_comment_lines), (
@@ -2712,7 +2649,7 @@ class TestSelectImageModel:
     async def test_happy_path_selects_and_does_not_escape(self) -> None:
         sel = IMAGE_MODEL_OPTION_SELECTORS[Model.GEM_PIX_2][0]
         page = self._page({sel: 1})
-        with patch("gflow_cli.api.transports.ui_automation.log") as mock_log:
+        with patch("gflow_cli.api.transports._ui_settings.log") as mock_log:
             await UiAutomationTransport._select_image_model(page, Model.GEM_PIX_2)
         assert mock_log.info.call_args[0][0] == "ui_automation.image_model_selected"
         page.keyboard.press.assert_not_called()
@@ -2725,10 +2662,10 @@ class TestSelectImageModel:
         page = self._page({two[1]: 1})
         with (
             patch(
-                "gflow_cli.api.transports.ui_automation.IMAGE_MODEL_OPTION_SELECTORS",
+                "gflow_cli.api.transports._ui_settings.IMAGE_MODEL_OPTION_SELECTORS",
                 patched,
             ),
-            patch("gflow_cli.api.transports.ui_automation.log") as mock_log,
+            patch("gflow_cli.api.transports._ui_settings.log") as mock_log,
         ):
             await UiAutomationTransport._select_image_model(page, Model.IMAGEN_3_5)
         assert mock_log.info.call_args[1]["via"] == two[1]
@@ -2737,8 +2674,9 @@ class TestSelectImageModel:
     async def test_no_match_raises_instead_of_warning(self) -> None:
         """WAS: logged a warning and generated on Flow's default, billing the user."""
         page = self._page({})
-        with pytest.raises(UiSelectorDriftError):
+        with pytest.raises(UiSelectorDriftError) as info:
             await UiAutomationTransport._select_image_model(page, Model.GEM_PIX_2)
+        assert info.value.charged == "no"  # #1336: settings run before submit
         # TWO Escapes: the model menu AND the generation-settings panel beneath
         # it. Raising skips the panel-close at the end of
         # _configure_generation_settings, and a single Escape would leave the
@@ -2752,10 +2690,11 @@ class TestSelectImageModel:
         """WAS: warned and returned, so --model was a silent no-op."""
         page = self._page({})
         with (
-            patch("gflow_cli.api.transports.ui_automation.IMAGE_MODEL_OPTION_SELECTORS", {}),
-            pytest.raises(UiSelectorDriftError),
+            patch("gflow_cli.api.transports._ui_settings.IMAGE_MODEL_OPTION_SELECTORS", {}),
+            pytest.raises(UiSelectorDriftError) as info,
         ):
             await UiAutomationTransport._select_image_model(page, Model.NARWHAL)
+        assert info.value.charged == "no"
 
 
 def _exit_agent_page(initial: dict) -> tuple[MagicMock, dict]:

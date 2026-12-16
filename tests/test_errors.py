@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import json
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -366,6 +369,14 @@ def test_configuration_error_exit_code():
     assert _exit_code_for(err) == 11
 
 
+def test_configuration_error_default_remediation_names_a_real_command() -> None:
+    """#1726: the default hint named `gflow config list-transports`, which never existed."""
+    hint = ConfigurationError("bad").remediation_hint
+    assert "list-transports" not in hint, hint
+    assert "make_transport" not in hint, hint
+    assert "gflow config list --show-origin" in hint, hint
+
+
 def test_auth_missing_error_exit_code():
     err = AuthMissingError("SAPISID cookie missing in profile")
     assert _exit_code_for(err) == 8
@@ -407,6 +418,18 @@ def test_batch_integrity_error_carries_indices() -> None:
     )
     assert err.prompt_indices == (1, 2)
     assert isinstance(err, GFlowError)
+
+
+def test_batch_integrity_error_advises_repairing_download_without_rerunning() -> None:
+    from gflow_cli.errors import BatchIntegrityError
+
+    err = BatchIntegrityError(detail="expected 4 files, got 3")
+
+    assert err.charged == "no"
+    assert err.resolved_next_action() == "reconcile"
+    assert err.remediation_hint is not None
+    assert "retry" not in err.remediation_hint.lower()
+    assert "integrity" in err.remediation_hint.lower() or "download" in err.remediation_hint.lower()
 
 
 # ---------- gflow_cli.exceptions alias ----------
@@ -588,6 +611,26 @@ def test_media_upload_rejected_error_exit_code_27():
     assert next(code for cls, code in EXIT_CODE_MAP.items() if isinstance(err, cls)) == 27
 
 
+def test_upload_consent_required_error_is_exit_46_and_asks_for_consent():
+    """#1496: the consent dialog is not a bad file. The subclass must resolve to 46
+    before its parent's 27 in the isinstance walk, and tell an agent to ask the owner."""
+    from gflow_cli.errors import (
+        MediaUploadRejectedError,
+        UploadConsentRequiredError,
+        is_retryable,
+        legacy_exit_code_for,
+    )
+
+    err = UploadConsentRequiredError(detail="consent dialog")
+    assert isinstance(err, MediaUploadRejectedError)
+    assert legacy_exit_code_for(err) == 46
+    problem = err.to_problem_details()
+    assert problem["next_action"] == "consent"
+    assert is_retryable(err) is False
+    assert problem["charged"] == "no"
+    assert problem["type"].endswith("/upload-consent-required")
+
+
 def test_mention_index_unavailable_error_exit_code_29():
     """Task B1: an @mention was present but its catalog source (character or
     media) failed to load. Distinct exit code 29 lets callers branch on 'the
@@ -641,7 +684,10 @@ def test_problem_details_without_ref_has_no_incident_key() -> None:
 
 def test_all_domain_errors_provide_remediation_hint() -> None:
     """Assert to_problem_details() returns remediation_hint for all domain error classes."""
-    from gflow_cli.errors import GFlowError
+    # Load every module that defines a GFlowError subclass, so discovery does not depend on
+    # which other tests ran in this worker first.
+    import gflow_cli.api.client  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    from gflow_cli.errors import CreditCapExceededError, GFlowError
 
     def get_subclasses(c: type[GFlowError]) -> set[type[GFlowError]]:
         subs = set(c.__subclasses__())
@@ -653,13 +699,16 @@ def test_all_domain_errors_provide_remediation_hint() -> None:
     assert len(domain_classes) >= 30
 
     for exc_cls in domain_classes:
-        try:
-            exc = exc_cls()
-        except TypeError:
+        if exc_cls is CreditCapExceededError:
+            exc = CreditCapExceededError(quoted=None, max_credits=0)
+        else:
             try:
-                exc = exc_cls("test detail")
+                exc = exc_cls()
             except TypeError:
-                exc = exc_cls(requested="classic")
+                try:
+                    exc = exc_cls("test detail")
+                except TypeError:
+                    exc = exc_cls(requested="classic")
 
         pd = exc.to_problem_details()
         hint = pd.get("remediation_hint", "")
@@ -702,13 +751,13 @@ def test_specific_remediation_hints() -> None:
         SceneConcatError().remediation_hint
         == "Ensure video clip dimensions and codecs match before concatenation"
     )
-    # #813: the hint must name the extra AND both packages it carries. It used to
+    # #813: the hint must name the extra AND packages it carries. It used to
     # say only "PyAV", so an operator whose `gflow-cli[chain]` install was missing
-    # Pillow was told to check the one dependency they already had.
+    # a required package was told to check the one dependency they already had.
     assert (
         FrameExtractionError().remediation_hint
         == "Verify input video file is readable and non-corrupt. Ensure the gflow-cli[chain] "
-        "extra and both packages it carries (av, pillow) are installed: "
+        "extra and its packages (av, pillow) are installed: "
         "pip install 'gflow-cli[chain]'"
     )
     # #493: the hint must name the artifacts drift sites actually write (the
@@ -765,3 +814,476 @@ def test_refused_2k_image_upscale_does_not_advise_2k() -> None:
 
     err = _unavailable_error(TargetResolution.RES_2K)
     assert "--scale 2k" not in (err.remediation_hint or "")
+
+
+def test_nothing_submitted_marks_a_pre_submit_error_charged_no() -> None:
+    from gflow_cli.errors import UiSelectorDriftError, nothing_submitted
+
+    with pytest.raises(UiSelectorDriftError) as info, nothing_submitted():
+        raise UiSelectorDriftError(detail="no radio")
+    assert info.value.charged == "no"
+
+
+def test_nothing_submitted_withholds_the_claim_once_a_submit_left() -> None:
+    """#1320 review: a stray Enter in a closing picker can submit; then it is not 'no'."""
+    from gflow_cli.errors import UiSelectorDriftError, nothing_submitted
+
+    with pytest.raises(UiSelectorDriftError) as info, nothing_submitted(sent=lambda: True):
+        raise UiSelectorDriftError(detail="chip vanished after the key press")
+    assert info.value.charged == "maybe"
+
+
+def test_free_read_turns_a_reconcile_into_an_uncharged_retry_1810() -> None:
+    from gflow_cli.errors import free_read
+    from gflow_cli.json_output import error_payload
+
+    with pytest.raises(WireFormatError) as info, free_read():
+        raise WireFormatError(detail="not an MP4")
+    problem = info.value.to_problem_details()
+    assert (problem["charged"], problem["next_action"]) == ("no", "retry")
+    assert error_payload(info.value)["error"]["retryable"] is True
+    # The class default speaks of payloads and prompts; a free read re-runs.
+    assert "simpler prompt" not in info.value.remediation_hint
+    assert "Re-run" in info.value.remediation_hint
+
+
+def test_free_read_retries_an_error_a_site_turned_non_retryable_1810() -> None:
+    """``reconcile`` there comes from the flag, not the class: still a charge-free retry."""
+    from gflow_cli.errors import free_read
+
+    with pytest.raises(TransportTimeoutError) as info, free_read():
+        raise TransportTimeoutError(detail="read timed out", retryable=False)
+    problem = info.value.to_problem_details()
+    assert (problem["charged"], problem["next_action"]) == ("no", "retry")
+    # A timeout carries no discovery payload, so the hint must not point at one.
+    assert "discovery payload" not in info.value.remediation_hint
+
+
+def test_free_read_keeps_a_site_specific_hint_1810() -> None:
+    from gflow_cli.errors import free_read
+
+    with pytest.raises(WireFormatError) as info, free_read():
+        raise WireFormatError(detail="unreadable", remediation_hint="Re-run once.")
+    assert info.value.remediation_hint == "Re-run once."
+
+
+@pytest.mark.parametrize(
+    ("raised", "action"),
+    [
+        (AuthExpiredError(detail="signed out"), "reauth"),
+        (ConfigurationError(detail="bad id"), "fix_input"),
+        (RateLimitError(detail="429"), "retry_after"),
+    ],
+)
+def test_free_read_keeps_every_action_but_reconcile_1810(raised: GFlowError, action: str) -> None:
+    from gflow_cli.errors import free_read
+
+    with pytest.raises(type(raised)) as info, free_read():
+        raise raised
+    problem = info.value.to_problem_details()
+    assert (problem["charged"], problem["next_action"]) == ("no", action)
+
+
+def test_free_read_lets_a_non_gflow_error_propagate_1810() -> None:
+    from gflow_cli.errors import free_read
+
+    with pytest.raises(ValueError, match="plain"), free_read():
+        raise ValueError("plain")
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: ValueError("bad value"),
+        lambda: RuntimeError("boom"),
+        lambda: __import__("playwright.async_api", fromlist=["TimeoutError"]).TimeoutError(
+            "Locator.click: Timeout 4000ms exceeded"
+        ),
+    ],
+    ids=["value_error", "runtime_error", "playwright_timeout"],
+)
+def test_nothing_submitted_marks_untyped_exception_uncharged_1968(
+    exc_factory: Callable[[], Exception],
+) -> None:
+    from gflow_cli.errors import is_marked_uncharged, nothing_submitted
+
+    for sent in (None, lambda: False):
+        exc = exc_factory()
+        with pytest.raises(type(exc)) as info, nothing_submitted(sent=sent):
+            raise exc
+        assert info.value is exc
+        assert is_marked_uncharged(info.value) is True
+
+
+def test_nothing_submitted_withholds_untyped_mark_when_sent_1968() -> None:
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    from gflow_cli.errors import is_marked_uncharged, nothing_submitted
+
+    exc = PlaywrightTimeoutError("Timeout after stray submit")
+    with pytest.raises(PlaywrightTimeoutError) as info, nothing_submitted(sent=lambda: True):
+        raise exc
+    assert is_marked_uncharged(info.value) is False
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: ValueError("plain"),
+        lambda: RuntimeError("boom"),
+        lambda: __import__("playwright.async_api", fromlist=["TimeoutError"]).TimeoutError(
+            "read timed out"
+        ),
+    ],
+    ids=["value_error", "runtime_error", "playwright_timeout"],
+)
+def test_free_read_marks_untyped_exception_uncharged_1968(
+    exc_factory: Callable[[], Exception],
+) -> None:
+    from gflow_cli.errors import free_read, is_marked_uncharged
+
+    exc = exc_factory()
+    with pytest.raises(type(exc)) as info, free_read():
+        raise exc
+    assert info.value is exc
+    assert is_marked_uncharged(info.value) is True
+
+
+def test_mark_uncharged_ignores_base_exceptions_read_only_types_and_mocks_1968() -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from gflow_cli.errors import (
+        clear_uncharged,
+        free_read,
+        is_marked_uncharged,
+        mark_uncharged,
+        nothing_submitted,
+    )
+
+    class _ImmutableError(Exception):
+        def __setattr__(self, name: str, value: object) -> None:
+            raise AttributeError(f"cannot set {name}")
+
+        def __delattr__(self, name: str) -> None:
+            raise AttributeError(f"cannot delete {name}")
+
+    for base_exc in (KeyboardInterrupt(), SystemExit(1), asyncio.CancelledError()):
+        with pytest.raises(type(base_exc)) as info, nothing_submitted():
+            raise base_exc
+        assert is_marked_uncharged(info.value) is False
+
+        with pytest.raises(type(base_exc)) as info, free_read():
+            raise base_exc
+        assert is_marked_uncharged(info.value) is False
+
+        clear_uncharged(base_exc)
+
+    for guard in (nothing_submitted, free_read):
+        immutable = _ImmutableError("immutable")
+        with pytest.raises(_ImmutableError) as info, guard():
+            raise immutable
+        assert info.value is immutable
+        assert is_marked_uncharged(info.value) is False
+
+    # Guard against MagicMock's truthy getattr.
+    assert is_marked_uncharged(MagicMock()) is False
+    # Calling mark_uncharged / clear_uncharged on a GFlowError leaves it untouched.
+    typed = WireFormatError(detail="x")
+    mark_uncharged(typed)
+    clear_uncharged(typed)
+    assert is_marked_uncharged(typed) is False
+
+    # clear_uncharged also tolerates immutable exceptions that appear marked.
+    class _ReadOnlyMarkedError(Exception):
+        _gflow_uncharged = True
+
+        def __delattr__(self, name: str) -> None:
+            raise AttributeError(f"cannot delete {name}")
+
+    clear_uncharged(_ReadOnlyMarkedError("ro"))
+
+
+def test_mark_prior_work_billed_clears_uncharged_on_untyped_exception_1968() -> None:
+    from gflow_cli.api.credit_cap import mark_prior_work_billed
+    from gflow_cli.errors import is_marked_uncharged, nothing_submitted
+
+    with pytest.raises(RuntimeError) as info, nothing_submitted():
+        raise RuntimeError("scene 2 pre-submit boom")
+    assert is_marked_uncharged(info.value) is True
+
+    mark_prior_work_billed(info.value, False)
+    assert is_marked_uncharged(info.value) is True
+
+    mark_prior_work_billed(info.value, True)
+    assert is_marked_uncharged(info.value) is False
+
+
+def test_movie_run_is_partial_clears_uncharged_when_earlier_media_billed_1968() -> None:
+    from types import SimpleNamespace
+
+    from gflow_cli.errors import is_marked_uncharged, nothing_submitted
+    from gflow_cli.services.movie_run import _is_partial  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(RuntimeError) as info, nothing_submitted():
+        raise RuntimeError("scene 1 pre-submit boom")
+    assert is_marked_uncharged(info.value) is True
+
+    manifest = SimpleNamespace(scenes=[object(), object()])
+    with pytest.raises(RuntimeError) as reraised:
+        _is_partial([], manifest, [info.value], ["billed-media-1"])  # type: ignore[arg-type]
+    assert reraised.value is info.value
+    assert is_marked_uncharged(reraised.value) is False
+
+
+def test_batch_partial_error_keeps_free_image_partials_uncharged() -> None:
+    from gflow_cli.errors import BatchPartialError, GFlowError
+
+    error = BatchPartialError(
+        partial_results=(object(),), cause=GFlowError("later prompt failed", charged="no")
+    )
+
+    assert error.charged == "no"
+
+
+def test_batch_partial_error_inherits_cause_charge_without_partial_results() -> None:
+    from gflow_cli.errors import BatchPartialError, GFlowError
+
+    error = BatchPartialError(cause=GFlowError("first prompt failed", charged="maybe"))
+
+    assert error.charged == "maybe"
+
+
+def test_marking_prior_work_billed_disables_retry_for_retryable_error() -> None:
+    from gflow_cli.api.credit_cap import mark_prior_work_billed
+    from gflow_cli.errors import FlowAppError, is_retryable
+
+    error = FlowAppError("selector drift", remediation_hint="retry in a moment")
+    mark_prior_work_billed(error, True)
+
+    assert error.resolved_next_action() == "reconcile"
+    assert is_retryable(error) is False
+    problem = error.to_problem_details()
+    assert problem["charged"] == "yes"
+    assert problem["next_action"] == "reconcile"
+    assert "check Flow" in error.remediation_hint
+    assert (
+        error.remediation_hint
+        == "This command already billed Flow for earlier work; check Flow before re-running."
+    )
+
+
+def test_batch_partial_maybe_charged_cause_keeps_its_retry_advice() -> None:
+    from gflow_cli.errors import BatchPartialError, TransportTimeoutError, is_retryable
+
+    cause = TransportTimeoutError("prompt 0 timed out", charged="maybe")
+    error = BatchPartialError(cause=cause)
+    assert error.resolved_next_action() == cause.resolved_next_action()
+    assert is_retryable(error) is is_retryable(cause)
+
+
+def test_mark_prior_work_preserves_non_retry_advice_and_cap_hint() -> None:
+    from gflow_cli.api.credit_cap import mark_prior_work_billed
+    from gflow_cli.errors import AuthExpiredError, CreditCapExceededError, InsufficientCreditsError
+
+    auth = AuthExpiredError("login required", charged="no")
+    auth_hint = auth.remediation_hint
+    mark_prior_work_billed(auth, True)
+    assert (auth.charged, auth.next_action, auth.remediation_hint) == ("yes", "reauth", auth_hint)
+
+    cap = CreditCapExceededError(quoted=10, max_credits=5)
+    cap_hint = cap.remediation_hint
+    mark_prior_work_billed(cap, True)
+    assert cap.charged == "yes"
+    assert cap.remediation_hint == cap_hint
+
+    funds = InsufficientCreditsError("insufficient", charged="no")
+    mark_prior_work_billed(funds, True)
+    assert funds.resolved_next_action() == "wait"
+
+
+def test_batch_partial_without_results_inherits_cause_recovery_metadata() -> None:
+    from gflow_cli.errors import BatchPartialError, FlowAgentUiError, is_retryable
+
+    cause = FlowAgentUiError("selector drift", charged="no")
+    error = BatchPartialError(cause=cause)
+
+    assert error.charged == "no"
+    assert error.resolved_next_action() == cause.resolved_next_action()
+    assert is_retryable(error) is is_retryable(cause)
+
+
+@pytest.mark.parametrize(
+    ("source", "function_name", "expected_guards"),
+    [
+        ("_ui_character.py", "_select_character_model", 3),
+        ("_ui_navigation.py", "_require_unblocked", 1),
+        ("_ui_prompt.py", "_switch_to_image_mode", 2),
+        ("_ui_settings.py", "_select_image_model", 3),
+        ("_ui_settings.py", "_set_count", 1),
+        ("_video_editor_mode.py", "_switch_to_video_mode", 2),
+        ("_video_settings.py", "_set_output_count", 1),
+        ("_video_settings.py", "_select_video_duration", 1),
+        ("_video_settings.py", "_switch_video_sub_mode", 1),
+    ],
+)
+def test_each_labs_presubmit_raise_site_keeps_its_charged_no_guard(
+    source: str, function_name: str, expected_guards: int
+) -> None:
+    """Pin #1336 guards to their owning function so each missing guard is caught."""
+    transport_dir = Path(__file__).parents[1] / "src" / "gflow_cli" / "api" / "transports"
+    tree = ast.parse((transport_dir / source).read_text(encoding="utf-8"))
+    functions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name
+    ]
+    assert len(functions) == 1
+
+    def is_drift_raise(node: ast.Raise) -> bool:
+        value = node.exc
+        if isinstance(value, ast.Await):
+            value = value.value
+        return (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id == "UiSelectorDriftError"
+        ) or (
+            isinstance(node.exc, ast.Await)
+            and isinstance(node.exc.value, ast.Call)
+            and isinstance(node.exc.value.func, ast.Attribute)
+            and node.exc.value.func.attr == "_mode_switch_error"
+        )
+
+    guarded_raises = {
+        id(raise_node)
+        for with_node in ast.walk(functions[0])
+        if isinstance(with_node, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Name)
+            and item.context_expr.func.id == "nothing_submitted"
+            for item in with_node.items
+        )
+        for raise_node in ast.walk(with_node)
+        if isinstance(raise_node, ast.Raise) and is_drift_raise(raise_node)
+    }
+    drift_raises = [
+        node
+        for node in ast.walk(functions[0])
+        if isinstance(node, ast.Raise) and is_drift_raise(node)
+    ]
+    assert len(guarded_raises) == expected_guards
+    assert len(guarded_raises) == len(drift_raises)
+
+
+def test_waf_refusal_final_is_not_retryable_and_not_charged() -> None:
+    from gflow_cli.api.refusal import waf_refusal_final
+    from gflow_cli.errors import (
+        WafRejectionError,
+        exit_code_for,
+        is_retryable,
+    )
+    from gflow_cli.mcp.tools import _gflow_error_dict
+
+    err = waf_refusal_final(reason="UNUSUAL_ACTIVITY")
+
+    assert isinstance(err, WafRejectionError)
+    assert exit_code_for(err) == 10
+    assert err.charged == "no"
+    assert err.retryable is False
+    assert err.next_action == "wait"
+    assert is_retryable(err) is False
+
+    pd = err.to_problem_details()
+    assert pd["charged"] == "no"
+    assert pd["next_action"] == "wait"
+    assert pd["type"] == "https://gflow-cli.dev/errors/waf-rejection"
+
+    mcp_dict = _gflow_error_dict(err)
+    assert mcp_dict["charged"] == "no"
+    assert mcp_dict["next_action"] == "wait"
+    assert mcp_dict["retryable"] is False
+
+
+def test_waf_refusal_final_remediation_names_headed_and_cooldown() -> None:
+    from gflow_cli.api.refusal import waf_refusal_final
+
+    err = waf_refusal_final(reason="UNUSUAL_ACTIVITY")
+
+    assert "--browser-visibility headed" in err.remediation_hint
+    assert "docs/ACCOUNT_SAFETY.md" in err.remediation_hint
+    assert "cooldown" in err.remediation_hint.lower()
+    assert "Both attempts were refused" in err.remediation_hint
+    assert "30" in err.remediation_hint
+    assert "60" in err.remediation_hint
+    assert "minute" in err.remediation_hint.lower()
+    assert "nothing" in err.remediation_hint.lower() and "charged" in err.remediation_hint.lower()
+
+
+# --- #1702: each remediation names the step that works on the path that raises it ---
+
+
+def test_auth_browser_rejected_remediation_names_the_chrome_login() -> None:
+    """Exit 14 surfaces only from the internal browser (internal_chromium.py), which
+    `auto` picks when Chrome is absent; the chrome strategy absorbs the rejection."""
+    hint = AuthBrowserRejectedError().remediation_hint or ""
+    assert "Install Google Chrome" in hint
+    assert "gflow auth login --browser chrome" in hint
+    assert "--profile" in hint
+    assert "--browser internal" in hint
+    assert "retries automatically" not in hint
+
+
+def test_video_model_selection_remediation_agrees_with_fix_input() -> None:
+    from gflow_cli.errors import VideoModelSelectionError
+
+    err = VideoModelSelectionError()
+    hint = err.remediation_hint or ""
+    assert err.next_action == "fix_input"
+    assert "transient" not in hint
+    assert "retry the command" not in hint
+    assert "Flow offered" in hint
+    assert "--model" in hint
+    assert "menu did not open" in hint  # the one case a re-run fixes
+    assert "#125" in hint
+
+
+def test_flow_access_unavailable_remediation_matches_googles_eligibility() -> None:
+    """support.google.com/flow/answer/16353333: 18 or older, a supported country, a
+    Google AI plan only for some features."""
+    from gflow_cli.errors import FlowAccessUnavailableError
+
+    hint = FlowAccessUnavailableError().remediation_hint or ""
+    assert "18 or older" in hint
+    assert "supported country" in hint
+    assert "only for some features" in hint
+    assert "Plus, Pro or Ultra subscription" not in hint
+    assert "https://support.google.com/flow/answer/16353333" in hint
+
+
+def test_every_split_name_is_exported_under_its_public_identity() -> None:
+    """#1715: the error classes and helpers live in ``gflow_cli._errors`` but are
+    reached, repr'd, pickled and recorded as ``gflow_cli.errors``. A name added there
+    without a re-export would silently keep its private path."""
+    import importlib
+    import pkgutil
+
+    import gflow_cli._errors as pkg
+    import gflow_cli.errors as errors
+
+    checked = 0
+    for info in pkgutil.iter_modules(pkg.__path__):
+        mod = importlib.import_module(f"{pkg.__name__}.{info.name}")
+        tree = ast.parse(Path(mod.__file__ or "").read_text(encoding="utf-8"))
+        defined = [
+            n.name
+            for n in tree.body
+            if isinstance(n, ast.ClassDef | ast.FunctionDef) and not n.name.startswith("_")
+        ]
+        for name in defined:
+            obj = getattr(mod, name)
+            assert getattr(errors, name, None) is obj, f"{info.name}.{name} is not re-exported"
+            assert obj.__module__ == "gflow_cli.errors", f"{name}: {obj.__module__}"
+            checked += 1
+    assert checked > 50, checked

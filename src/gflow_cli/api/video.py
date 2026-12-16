@@ -12,6 +12,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import PurePath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -92,6 +93,26 @@ class VideoModel(StrEnum):
 # ``omni_flash`` (10s capable) is a plain opt-in via an explicit ``--model``.
 I2V_DEFAULT_MODEL: VideoModel = VideoModel.VEO_3_1_LITE
 
+#: Default and supported models for video-to-video editing (``jIps6`` on flow.google.com).
+#: Measured live 2026-11-24: Flow's edit surface offers only the Omni Flash models
+#: (``macaron_cookie_edit`` / ``abra_edit``); Veo models have no V2V edit keys.
+EDIT_DEFAULT_MODEL: VideoModel = VideoModel.OMNI_1_2_FLASH
+EDIT_SUPPORTED_MODELS: frozenset[VideoModel] = frozenset(
+    {VideoModel.OMNI_1_2_FLASH, VideoModel.OMNI_FLASH}
+)
+#: Hard wire limit on reference images for video-to-video editing (``jIps6`` ``entry[8]``).
+#: Measured live at $0 (2026-11-24): the UI allows attaching >5 images with no warning,
+#: but Flow's ``jIps6`` request silently truncates ``entry[8]`` to 5 images.
+MAX_EDIT_REFERENCE_IMAGES = 5
+#: Video containers Flow's uploader accepts (its file input ``accept`` list). r2v refuses
+#: a ``--ref`` with one of these suffixes and names ``gflow video edit`` instead (#1540).
+VIDEO_FILE_EXTENSIONS = frozenset({".mp4", ".m4v", ".mov", ".3gp", ".avi"})
+
+
+def is_video_file(path: str | Path) -> bool:
+    """True when ``path`` names a video container Flow's uploader accepts."""
+    return PurePath(path).suffix.lower() in VIDEO_FILE_EXTENSIONS
+
 
 # Module-level alias map — friendly CLI strings -> VideoModel. Hoisted out of
 # `VideoModel.from_cli` (defined after the class so the members resolve) so
@@ -101,8 +122,9 @@ _VIDEO_MODEL_FROM_CLI: dict[str, VideoModel] = {
     "omni_1.2_flash": VideoModel.OMNI_1_2_FLASH,
     "omni_1_2_flash": VideoModel.OMNI_1_2_FLASH,
     "omni_1.2": VideoModel.OMNI_1_2_FLASH,
-    "omni": VideoModel.OMNI_FLASH,
-    "flash": VideoModel.OMNI_FLASH,
+    # Short aliases follow the current Omni: Flow retires Omni 1.1 Flash on 2026-12-07 (#1379).
+    "omni": VideoModel.OMNI_1_2_FLASH,
+    "flash": VideoModel.OMNI_1_2_FLASH,
     "veo_3_1_lite": VideoModel.VEO_3_1_LITE,
     "veo_lite": VideoModel.VEO_3_1_LITE,
     "lite": VideoModel.VEO_3_1_LITE,
@@ -300,6 +322,10 @@ class GenerateVideoRequest:
     end_image_ref_local_path: Path | None = None
     start_image_ref_local_sha256: str = ""
     end_image_ref_local_sha256: str = ""
+    # True when the local catalog records this frame UUID in the target project
+    # (#1542, mirroring ImageRef.in_project from #913/#995).
+    start_image_ref_in_project: bool = False
+    end_image_ref_in_project: bool = False
     # Display name of the target project for the media picker's project-menu
     # match (#287: the menu lists projects by NAME, not id). Optional override
     # (--project-name / GFLOW_CLI_PROJECT_NAME); when None the transport
@@ -324,9 +350,12 @@ class GenerateVideoRequest:
     ui_mode: UiMode | None = None
     # Requested video resolution ("360p" or "720p", Omni models only); None -> Flow default
     resolution: str | None = None
+    max_credits: int | None = None
 
     def __post_init__(self) -> None:
         self._validate_prompt()
+        if self.max_credits is not None and self.max_credits < 0:
+            raise ValueError("max_credits must be >= 0")
         self._validate_duration()
         self._validate_resolution()
         self._validate_count()
@@ -400,13 +429,22 @@ class GenerateVideoRequest:
             raise ValueError(msg)
 
     def _validate_frame_ref_ids(self) -> None:
-        for slot, ref_id, display_name, local_path, local_sha256, alternatives in (
+        for (
+            slot,
+            ref_id,
+            display_name,
+            local_path,
+            local_sha256,
+            in_project,
+            alternatives,
+        ) in (
             (
                 "start",
                 self.start_image_ref_id,
                 self.start_image_ref_display_name,
                 self.start_image_ref_local_path,
                 self.start_image_ref_local_sha256,
+                self.start_image_ref_in_project,
                 (self.start_image, self.start_image_ref_name),
             ),
             (
@@ -415,9 +453,13 @@ class GenerateVideoRequest:
                 self.end_image_ref_display_name,
                 self.end_image_ref_local_path,
                 self.end_image_ref_local_sha256,
+                self.end_image_ref_in_project,
                 (self.end_image, self.end_image_ref_name),
             ),
         ):
+            if in_project and ref_id is None:
+                msg = f"{slot}_image_ref_in_project requires {slot}_image_ref_id"
+                raise ValueError(msg)
             if display_name and ref_id is None:
                 msg = f"{slot}_image_ref_display_name requires {slot}_image_ref_id"
                 raise ValueError(msg)
@@ -524,6 +566,67 @@ class GenerateVideoRequest:
 
 
 @dataclass(frozen=True)
+class EditVideoRequest:
+    """Inputs for ONE video-to-video edit on ``flow.google.com`` (``jIps6``).
+
+    Accepts either a local ``source_video`` file (uploaded via toolbar and bound
+    in Main Composer Ingredients; supports ``count`` 1–4) or an existing Flow
+    ``source_media_id`` (edited in Clip Editor ``/project/<pid>/edit/<id>``,
+    single-clip output ``count=1`` only), plus 0–5 local ``reference_images``
+    (hard wire cap enforced up front because Flow's ``jIps6`` ``entry[8]``
+    silently truncates beyond 5).
+    """
+
+    prompt: str
+    source_video: Path | None = None
+    source_media_id: str | None = None
+    reference_images: tuple[Path, ...] = ()
+    model: VideoModel = EDIT_DEFAULT_MODEL
+    aspect: Aspect | None = None
+    resolution: str | None = None
+    max_credits: int | None = None
+    original_prompt: str | None = None
+    tool: AppliedTool | None = None
+    count: int = 1
+
+    def __post_init__(self) -> None:
+        if not self.prompt.strip():
+            msg = "prompt must not be empty"
+            raise ValueError(msg)
+        if (self.source_video is None) == (self.source_media_id is None):
+            msg = "exactly one of source_video or source_media_id must be provided"
+            raise ValueError(msg)
+        if self.source_media_id is not None and not is_media_uuid(self.source_media_id):
+            msg = f"source_media_id {self.source_media_id!r} is not a valid Flow media UUID"
+            raise ValueError(msg)
+        if type(self.count) is not int or not (1 <= self.count <= 4):
+            msg = f"count must be 1-4, got {self.count}"
+            raise ValueError(msg)
+        if self.max_credits is not None and (
+            isinstance(self.max_credits, bool) or self.max_credits < 0
+        ):
+            msg = "max_credits must be >= 0"
+            raise ValueError(msg)
+        if self.aspect is Aspect.SQUARE:
+            msg = "video edit does not support the SQUARE aspect; use 9:16 or 16:9"
+            raise ValueError(msg)
+        if self.resolution is not None and self.resolution not in ("360p", "720p"):
+            msg = f"resolution must be '360p' or '720p', got {self.resolution!r}"
+            raise ValueError(msg)
+        if self.model not in EDIT_SUPPORTED_MODELS:
+            supported = ", ".join(sorted(m.value for m in EDIT_SUPPORTED_MODELS))
+            msg = f"video edit supports only Omni models ({supported}), got {self.model.value!r}"
+            raise ValueError(msg)
+        if len(self.reference_images) > MAX_EDIT_REFERENCE_IMAGES:
+            msg = (
+                f"video edit allows at most {MAX_EDIT_REFERENCE_IMAGES} reference image(s) "
+                f"(Flow silently truncates jIps6 beyond {MAX_EDIT_REFERENCE_IMAGES}); "
+                f"got {len(self.reference_images)}"
+            )
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True)
 class VideoStatus:
     """Terminal-or-not status of one in-flight video generation."""
 
@@ -576,6 +679,50 @@ class VideoResult:
     project_id: str | None = None
     flow_operation_id: str | None = None
     workflow_id: str | None = None  # see VideoStarted.workflow_id (#898)
+    quoted_credits: int | None = None
+    #: ``"direct_http"`` when the clip was submitted over direct HTTP; ``None`` on the UI path.
+    transport: str | None = None
+    #: ``"headless"`` / ``"headed"``: the browser the clip's run used; ``None`` when unknown.
+    visibility: str | None = None
+    #: True when Flow refused the first direct submit and the retry produced this clip.
+    retried: bool = False
+    #: The resolved request the direct path sent (for a bare t2v, the account's selection);
+    #: ``None`` when the UI path ran, where the caller's request (or Flow's picker) is the answer.
+    sent_request: GenerateVideoRequest | None = None
+    #: Individual outcomes in submission order when ``count > 1`` (empty for single-clip runs).
+    variants: tuple[VideoResult, ...] = ()
+    #: Download or relocation error when Flow completed the clip but delivery failed locally.
+    download_error: str | None = None
+
+    @property
+    def route(self) -> str:
+        """``"direct"`` when the clip was submitted over direct HTTP, else ``"ui"``."""
+        return "direct" if self.transport == "direct_http" else "ui"
+
+
+def raise_if_video_failed(result: VideoResult, flow_media_id: str | None) -> None:
+    """Raise a reconcile-marked FlowApiError when Flow accepted then failed the job."""
+    if result.status.succeeded:
+        return
+    from gflow_cli.errors import FlowApiError  # noqa: PLC0415 - keep the api layer light
+
+    reasons = (
+        ", ".join(result.status.failure_reasons)
+        if result.status.failure_reasons
+        else result.status.error_message or "Unknown reason"
+    )
+    raise FlowApiError(
+        f"Video generation failed: {reasons}",
+        # #1201: Flow took the submit; same answer as CLI video_result.
+        next_action="reconcile",
+        operation_id=flow_media_id or None,
+        # Not the class's "retry the API call": Flow may have billed it.
+        remediation_hint=(
+            "Flow took this job and then reported it failed, so it may "
+            "have charged for it. Check the project on Flow before "
+            "running it again."
+        ),
+    )
 
 
 # Callback type: invoked by the transport the moment a media_id becomes known,

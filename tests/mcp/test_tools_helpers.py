@@ -180,7 +180,7 @@ class _Asset:
     def __init__(
         self,
         local_files,
-        flow_media_id="m",
+        flow_media_id="550e8400-e29b-41d4-a716-446655440000",  # _A_UUID
         metadata_json=None,
         kind: AssetKind = AssetKind.IMAGE,
         flow_project_id=None,
@@ -297,6 +297,24 @@ def test_resolve_payload_refs_i2v_rejects_non_image_asset(tmp_path: Path) -> Non
     assert err["error"]["title"] == "Reference Not Usable"
 
 
+def test_resolve_payload_refs_r2v_refuses_a_catalogued_video_uuid(tmp_path: Path) -> None:
+    """#1540: a clip's media UUID resolves to its .mp4, which the extension-only refusal
+    never saw; the catalog kind refuses it with the same 400 naming gflow_edit_video."""
+    from gflow_cli.mcp.tools import _resolve_payload_refs
+
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"video")
+    repo = _FakeRepo(asset=_Asset([_LocalFile(clip)], kind=AssetKind.VIDEO))
+    payload: dict[str, object] = {"refs": [_A_UUID]}
+
+    err = _resolve_payload_refs(repo, "default", payload, task_type="r2v")
+
+    assert err is not None
+    assert err["error"]["title"] == "Video Clip As Reference"
+    assert "gflow_edit_video" in err["error"]["detail"]
+    assert "reference_images" not in payload
+
+
 def test_resolve_payload_refs_i2v_project_alone_is_not_usable() -> None:
     """A catalogued project id is a routing hint, not a frame: still refused (#995)."""
     from gflow_cli.mcp.tools import _resolve_payload_refs
@@ -308,6 +326,22 @@ def test_resolve_payload_refs_i2v_project_alone_is_not_usable() -> None:
 
     assert err is not None
     assert err["error"]["title"] == "Reference Not Usable"
+
+
+def test_resolve_payload_refs_i2v_records_flow_project() -> None:
+    """#1542: catalog flow_project_id rides in the i2v payload for same-project binding."""
+    from gflow_cli.mcp.tools import _resolve_payload_refs
+
+    repo = _FakeRepo(
+        asset=_Asset([], metadata_json={"display_name": "Stone corridor"}, flow_project_id="proj-1")
+    )
+    payload = {"start_image_ref": _A_UUID, "end_image_ref": _A_UUID, "project_id": "proj-1"}
+    err = _resolve_payload_refs(repo, "default", payload, task_type="i2v")
+    assert err is None
+    assert payload["start_image_ref_display_name"] == "Stone corridor"
+    assert payload["start_image_ref_flow_project_id"] == "proj-1"
+    assert payload["end_image_ref_display_name"] == "Stone corridor"
+    assert payload["end_image_ref_flow_project_id"] == "proj-1"
 
 
 def test_resolve_payload_refs_r2v_refs_merge_into_reference_images(tmp_path: Path) -> None:
@@ -398,6 +432,28 @@ def test_resolve_payload_refs_image_records_flow_project() -> None:
     }
 
 
+def test_resolve_payload_refs_image_refuses_a_catalogued_video() -> None:
+    """#933: a clip's UUID left in ``refs`` would go direct as an out-of-project image
+    reference, a billed submit; it is a 400 before the queue."""
+    from gflow_cli.mcp.tools import _resolve_payload_refs
+
+    repo = _FakeRepo(asset=_Asset([], flow_media_id=_A_UUID, kind=AssetKind.VIDEO))
+    err = _resolve_payload_refs(repo, "default", {"refs": [_A_UUID]}, task_type="i2i")
+    assert err is not None
+    assert err["error"]["title"] == "Video Clip As Reference"
+
+
+def test_resolve_payload_refs_image_sends_the_assets_media_id() -> None:
+    """#933: a ref matched by workflow id or local id is sent as the asset's media id."""
+    from gflow_cli.mcp.tools import _resolve_payload_refs
+
+    repo = _FakeRepo(asset=_Asset([], flow_media_id=_A_UUID, flow_project_id="proj-2"))
+    payload = {"refs": ["11111111-2222-4333-8444-555555555555"]}
+    assert _resolve_payload_refs(repo, "default", payload, task_type="i2i") is None
+    assert payload["refs"] == [_A_UUID]
+    assert payload["ref_meta"] == {_A_UUID: {"flow_project_id": "proj-2"}}
+
+
 def test_format_mcp_error_with_detail_and_remediation() -> None:
     from gflow_cli.errors import ContentPolicyError
     from gflow_cli.mcp.tools import _format_mcp_error, _gflow_error_dict
@@ -430,3 +486,93 @@ def test_format_mcp_error_without_remediation_hint() -> None:
     formatted = _format_mcp_error(exc)
     assert formatted == "[GFlowError] Something failed"
     assert "(Remediation:" not in formatted
+
+
+def test_adapt_tools_returns_structured_bad_param_without_echoing_input() -> None:
+    """#1478: invalid_tools returns structured problem details and logs only error type/loc."""
+    import structlog.testing
+
+    from gflow_cli.mcp.tools import _adapt_tools
+
+    with structlog.testing.capture_logs() as logs:
+        res = _adapt_tools(
+            [
+                {"name": "creative-director", "options": {}},
+                {"name": "BAD!TOKEN", "options": {"secret_option_key": 123}},
+            ],
+            category="image",
+        )
+
+    assert isinstance(res, dict)
+    assert res["status"] == "invalid_tools"
+    err = res["error"]
+    assert isinstance(err, dict)
+    assert err["type"] == "https://gflow-cli.dev/errors/bad-parameter"
+    assert err["status"] == 400
+    assert (err["charged"], err["next_action"], err["retryable"]) == ("no", "fix_input", False)
+    assert "Item 1" in err["detail"]
+    assert "BAD!TOKEN" not in str(res)
+    assert "secret_option_key" not in str(res)
+    assert "123" not in str(res)
+
+    warn = [entry for entry in logs if entry.get("event") == "mcp.tool.invalid_tools"]
+    assert len(warn) == 1
+    assert warn[0]["index"] == 1
+    assert warn[0]["errors"] == [
+        {"type": "string_pattern_mismatch", "loc": ["name"]},
+        {"type": "string_type", "loc": ["options"]},
+    ]
+    assert "BAD!TOKEN" not in str(warn[0])
+    assert "secret_option_key" not in str(warn[0])
+    assert "123" not in str(warn[0])
+
+
+def test_adapt_tools_refuses_an_option_value_with_a_comma_and_says_why() -> None:
+    """#1841: the spec would split it into an option that does not exist; say so instead."""
+    from gflow_cli.mcp.tools import _adapt_tools
+
+    res = _adapt_tools(
+        [{"name": "creative-director", "options": {"style": "cinema", "mood": "dark, rainy"}}],
+        category="image",
+    )
+
+    assert isinstance(res, dict) and res["status"] == "invalid_tools"
+    assert "cannot contain ','" in res["error"]["detail"]
+    assert res["error"]["errors"] == [{"field": "tools", "rule": "schema", "limit": None}]
+    assert "rainy" not in str(res)
+
+
+def test_adapt_tools_keeps_the_items_in_order_and_maps_none_to_no_specs() -> None:
+    from gflow_cli.mcp.tools import _adapt_tools
+
+    assert _adapt_tools(None, category="image") == ()
+    assert _adapt_tools([], category="image") == ()
+    items = [{"name": "creative-director", "options": {"style": "cinema"}}, {"name": "storyboard"}]
+    assert _adapt_tools(items, category="image") == (
+        "creative-director:style=cinema",
+        "storyboard",
+    )
+
+
+def test_task_payload_missing_row_returns_indeterminate_problem_details(tmp_path: Path) -> None:
+    """#1478: missing task row returns structured indeterminate error + task_id."""
+    from gflow_cli.data.store import DataStore
+    from gflow_cli.mcp import openai_errors
+    from gflow_cli.mcp.tools import task_payload
+
+    db = tmp_path / "empty_queue.db"
+    with DataStore.open(db):
+        pass
+
+    payload = task_payload("default", "task-missing-42", db)
+    assert payload["status"] == "error"
+    assert payload["task_id"] == "task-missing-42"
+    err = payload["error"]
+    assert isinstance(err, dict)
+    assert err["type"] == "https://gflow-cli.dev/errors/indeterminate-outcome"
+    assert (err["charged"], err["next_action"], err["retryable"]) == ("maybe", "reconcile", False)
+    assert "task-missing-42" in err["detail"]
+
+    resp = openai_errors.tool_failure(payload)
+    assert resp.status_code == 500
+    assert resp.headers["x-should-retry"] == "false"

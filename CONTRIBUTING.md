@@ -22,11 +22,12 @@ What a contributor PR is expected to have gone through, phase by phase:
 |---|---|---|
 | Touching a GitHub issue | [`issue-assessment`](skills/issue-assessment/SKILL.md) | A verdict (CONFIRMED / LIKELY / NEEDS-INFO …) and which surfaces reproduce it — CLI, MCP, or both |
 | Transport / auth / selector / schema change | [`predict`](skills/predict/SKILL.md) | A GO / CAUTION / STOP verdict **before** code exists; STOP means open an issue instead |
-| Any feature | [`scenario`](skills/scenario/SKILL.md) → [`plan`](skills/plan/SKILL.md) | `docs/superpowers/plans/<date>-<slug>/SCENARIO.md` + `PLAN.md` — the edge-case table and the task list; link them from the PR (they live on the branch and in the PR's history; at release the durable facts are folded into `docs/superpowers/memory/` and the plan dir is removed) |
+| Any feature | [`scenario`](skills/scenario/SKILL.md) → [`plan`](skills/plan/SKILL.md) | `.local/plans/<date>-<slug>/SCENARIO.md` + `PLAN.md` — the edge-case table and the task list. They are working material and stay out of the repository (see AGENTS.md § Standard Workflow Sequence); the PR body states the scenarios and tasks it covers |
 | Every commit | [`check`](skills/check/SKILL.md) | The Impeccable Routine green (it is the exact CI gate), plus the **step 1b** CLI↔MCP mirror sweep no CI gate can see |
 | Any behavior change | [`tests/e2e/`](tests/e2e/) | The e2e test you ran, or the new one you wrote. E2E is the layer that proves the change works against real Flow — unit + integration + BDD green is never the whole story here. Name the test and paste its result |
 | Anything on a generation path | [`live-verify`](skills/live-verify/SKILL.md) | Evidence against real Flow **on top of** the e2e run — the 5-layer ledger; say plainly what you could **not** verify |
 | Opening the PR | [`pr-council-review`](skills/pr-council-review/SKILL.md) / [`branch-review`](.claude/commands/gflow/branch-review.md) | The multi-dimension council (correctness, quality, security, tests, memory, YAGNI, parity …); maintainers run it on every PR, so running it yourself first removes a round trip |
+| Red SonarCloud check | [`sonar`](skills/sonar/SKILL.md) | Zero new issues — the gate measures *new* code |
 | Auth or reCAPTCHA | [`known-issues`](skills/known-issues/SKILL.md) | Known-broken surfaces have documented workarounds; rediscovering them costs days |
 
 Four rules the pipeline enforces that catch first-time contributors most often:
@@ -51,6 +52,8 @@ The PR template's *Lifecycle* checklist mirrors this table. Tick what applies, s
 does not, and say why — a reviewer can then start from your evidence instead of re-deriving it.
 
 ### Reporting that something is broken? Spike it first
+
+File it with the [issue forms](https://github.com/ffroliva/gflow-cli/issues/new/choose): *Bug report*, *Feature request*, or *Flow surface change* when Flow itself seems to have moved. They ask for exactly what triage needs.
 
 An e2e test proves a **fix**. A spike proves a **diagnosis** — and it is what turns "this
 does not work for me" into something a maintainer can act on without owning your account.
@@ -77,8 +80,8 @@ day to undo.
 
 **Redact before you attach.** Raw captures carry cookies, Bearer tokens and prompts, and
 `*.har` is gitignored repo-wide for that reason. Run
-`python scripts/dev/har-spike/extract_har_summary.py <capture>.har --host <host>` and attach
-the **summary** — it is redacted by design and is what a maintainer needs anyway. Never paste
+`python scripts/dev/har-spike/extract_har_summary.py <capture>.har` (keep its default API host) and attach
+the **summary**, after reading it: it is redacted by design and is what a maintainer needs anyway. Never paste
 a raw HAR or an unredacted incident bundle into an issue.
 
 > **Windows-only today.** The CDP harness is nine PowerShell scripts; a portable Python twin
@@ -147,7 +150,18 @@ async def test_full_t2i_roundtrip(): ...
 @pytest.mark.e2e
 @pytest.mark.e2e_video         # Cost sub-marker: spends ~1 Veo credit (most expensive).
 async def test_full_i2v_roundtrip(): ...
+
+@pytest.mark.engine_contract   # Real browser engine vs system Chrome, no Flow account.
+async def test_last_and_nth_minus_one_count_a_single_match(): ...
 ```
+
+`engine_contract` tests check gflow against each installed browser engine
+(`playwright`, and `patchright` when the extra is installed): a locator check on system
+Chrome (#1319) and a parse of the patchright driver bundle's disabled-feature list
+(#1324). They catch driver regressions that the unit suite's fake pages cannot see. They
+are excluded from the default run; run them with `uv sync --extra dev --extra patchright`,
+then `uv run pytest -m engine_contract`. The `engine-contract` CI job does exactly that
+and fails if fewer than three of them execute, so a skipped case fails the build.
 
 **E2E is required, not optional.** CI cannot run these — they need a live authenticated
 profile — so the e2e layer is the one gate that only a human, or an agent with credentials,
@@ -189,11 +203,11 @@ cost table, and run commands.
 ### Coverage targets
 
 - **`src/gflow_cli/cli.py`, `src/gflow_cli/cli_image.py`, `src/gflow_cli/cli_video.py`**: 70%+ (CLI plumbing — some Click branches are hard to unit-test)
-- **`src/gflow_cli/api/`**: 90%+ (the meat — every captured route has a contract test)
-- **`src/gflow_cli/auth.py`, `config.py`, `paths.py`, `profile_store.py`**: 80%+
-- **Overall**: 80%+
+- **`src/gflow_cli/api/`**: 90%+ (target 95% — every captured route has a contract test)
+- **`src/gflow_cli/auth.py`, `config.py`, `paths.py`, `profile_store.py`**: 90%+
+- **Overall and new code**: 90%+ (target 95%)
 
-`uv run pytest --cov=gflow_cli --cov-fail-under=80` enforces the floor. Don't merge below it.
+`uv run pytest --cov=gflow_cli --cov-fail-under=90` enforces the floor locally, and CI enforces `--fail-under=90` on combined shard coverage. Don't merge below it.
 
 ## Quality gates (run before commit)
 
@@ -209,13 +223,14 @@ uv run python scripts/ci/check_website_docs_pii.py    # no private identifiers i
 uv run python scripts/ci/generate_website_docs.py --check  # website mirror in sync
 uv run python scripts/ci/check_council_memory.py      # council memory slugs resolve both ways
 uv run python scripts/ci/generate_plugin_skills.py --check  # shipped plugin skills match skills/
+uv run python scripts/ci/check_commit_trailers.py  # no AI attribution in branch commits
 uv run ruff check src tests          # lint
 uv run ruff format --check src tests # formatting
 uv run pyright src                   # type-check (strict on src/gflow_cli/)
 uv run pytest -q --cov=gflow_cli      # tests + coverage
 ```
 
-CI runs all of them on every push (this list is kept identical to AGENTS.md's; a shorter
+CI runs all of them (the commit-trailer check on pull requests only; this list is kept identical to AGENTS.md's; a shorter
 copy once shipped a stale website mirror to a green local run and a red CI). Documentation is part of the merge gate: update
 the relevant docs for behavior, workflow, configuration, architecture, or
 operator-facing changes. If no documentation change is needed, state that in
@@ -242,6 +257,23 @@ exactly this review taste — `/ponytail-review` audits a diff for over-engineer
 **recommended, not required** accelerant: the D14 rubric applies with or without it, so no
 contributor is blocked for lacking the plugin.
 
+### SonarCloud quality gate
+
+On top of the twelve gates, CI runs a **SonarCloud** analysis whose quality gate must be
+**green** before a PR is merge-ready — the target is **zero new issues** on changed code
+(new and overall bugs, vulnerabilities, and code smells = rating A; new-code and overall
+coverage ≥ 90%, **target 95%**; duplicated lines ≤ 3%; security hotspots reviewed = 100%).
+The local `--cov-fail-under=90` gate already pre-empts the coverage floor, so if your
+tests are green locally you have usually cleared the part of the gate you can run yourself.
+
+SonarCloud is **server-side and maintainer-run**: it needs a repo secret (`SONAR_TOKEN`)
+that, for security, GitHub does **not** share with pull requests from forks. So **on a
+fork PR the SonarCloud check is skipped** — you cannot run it, and that is expected. A
+maintainer checks the gate before merging (and, for fork PRs, may re-run the branch
+internally to produce an analysis). Don't worry if you see the SonarCloud check absent or
+skipped on your PR; focus on keeping the six local gates green and your diff free of new
+smells. Full policy: [`docs/GITHUB.md`](docs/GITHUB.md) § SonarCloud Quality Gate.
+
 ### Script output convention
 
 All runtime output — smoke runs, debug dumps, generated images — **must** go
@@ -263,6 +295,16 @@ gate blocks this.
 4. **Add a `live` test** that runs the real flow end-to-end (skipped in CI by default).
 5. **Update `CHANGELOG.md`** under `[Unreleased] → Added`.
 6. **Document** the route in the README's Architecture section if it's a new capability.
+
+## Documentation language
+
+The repository is public, so everything committed is project documentation: docs,
+specs, plans, scenarios, changelog entries, issue and PR text, and commit messages are
+written formally and neutrally, in the third person and present tense, for a reader
+with no access to the conversation that produced them. New plans, scenarios, specs and spike
+records are not committed at all: they stay in `.local/plans/`. A design decision is recorded as
+decision, rationale and consequences, not as who decided it. Working notes, review
+trails and private research stay out of the tree (`.local/` is git-ignored for them).
 
 ## Commit messages
 

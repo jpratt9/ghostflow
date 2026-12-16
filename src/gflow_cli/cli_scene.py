@@ -10,12 +10,22 @@ import structlog
 from rich.console import Console
 from rich.markup import escape
 
-from gflow_cli._cli_helpers import _make_provider_dir, _resolve_profile, run_with_handlers
+from gflow_cli import json_output
+from gflow_cli._cli_helpers import (
+    OutputFormat,
+    _make_provider_dir,
+    _resolve_profile,
+    out_file_option,
+    output_format_option,
+    run_with_handlers,
+    spends_credits,
+)
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.scene import Scene, SceneWorkflow, SceneWorkflowMetadata
 from gflow_cli.config import get_settings
 from gflow_cli.data.models import OperationKind
 from gflow_cli.data.recorder import OperationRecorder
+from gflow_cli.errors import free_read
 
 console = Console()
 log = structlog.get_logger(__name__)
@@ -60,20 +70,18 @@ def scene() -> None:
     """Compose ordered, trimmable video clips into a Flow Scene (Add Clip)."""
 
 
+@spends_credits(False)
 @scene.command("create")
 @click.option("--project", "project_id", required=True, help="Flow project id.")
 @click.argument("clip_refs", nargs=-1, required=True)
-@click.option(
-    "--output",
-    "-o",
+@out_file_option(
     "output",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=None,
     help="Render the composed scene into a single extended .mp4 at this path "
     "(server-side, credit-free; takes up to ~3 min). Without it, only the "
     "Flow scene is composed (no local file).",
 )
-@click.option("--force", is_flag=True, default=False, help="Overwrite --output if it exists.")
+@output_format_option(has_out_file=True)
+@click.option("--force", is_flag=True, default=False, help="Overwrite --out-file if it exists.")
 @click.option("--profile", default=None, help="Profile name (overrides default).")
 def create(
     project_id: str,
@@ -81,10 +89,12 @@ def create(
     output: Path | None,
     force: bool,
     profile: str | None,
+    as_json: bool,
+    output_format: str = "table",
 ) -> None:
     """Compose a new scene from CLIP_REFS (each: workflowId[:start-end]).
 
-    With --output, also renders the scene into one extended .mp4 via Flow's
+    With --out-file, also renders the scene into one extended .mp4 via Flow's
     server-side concatenation (credit-free, no ffmpeg).
     """
     try:
@@ -96,44 +106,58 @@ def create(
     if output is not None:
         output = output.expanduser()
         if output.suffix.lower() != ".mp4":
-            console.print(f"[yellow]--output has no .mp4 suffix; using[/yellow] {output}.mp4")
+            console.print(f"[yellow]--out-file has no .mp4 suffix; using[/yellow] {output}.mp4")
             output = output.with_suffix(".mp4")
         if output.exists() and not force:
             msg = f"{output} already exists; pass --force to overwrite."
             raise click.UsageError(msg)
     profile_name = _resolve_profile(profile)
     pdir = _make_provider_dir(profile_name)
-    settings = get_settings()
+    is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
         lambda: _run_create(
             profile_name=profile_name,
             profile_dir=pdir,
-            headless=settings.headless,
             project_id=project_id,
             refs=refs,
             output=output,
+            as_json=as_json,
+            output_format=output_format,
         ),
         cli_command="scene create",
+        as_json=is_json,
+        output_format=output_format,
     )
 
 
+@spends_credits(False)
 @scene.command("show")
 @click.option("--scene", "scene_id", required=True, help="Scene id to read back.")
 @click.option("--project", "project_id", required=True, help="Flow project id.")
 @click.option("--profile", default=None, help="Profile name (overrides default).")
-def show(scene_id: str, project_id: str, profile: str | None) -> None:
+@output_format_option(help="Output format (json|table|id).")
+def show(
+    scene_id: str,
+    project_id: str,
+    profile: str | None,
+    as_json: bool,
+    output_format: str = "table",
+) -> None:
     """Read back a scene's clip order and trims."""
     profile_name = _resolve_profile(profile)
     pdir = _make_provider_dir(profile_name)
-    settings = get_settings()
+    is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
         lambda: _run_show(
             profile_dir=pdir,
-            headless=settings.headless,
             scene_id=scene_id,
             project_id=project_id,
+            as_json=as_json,
+            output_format=output_format,
         ),
         cli_command="scene show",
+        as_json=is_json,
+        output_format=output_format,
     )
 
 
@@ -182,18 +206,22 @@ async def _run_create(
     *,
     profile_name: str,
     profile_dir: Path,
-    headless: bool,
     project_id: str,
     refs: list[ClipRef],
     output: Path | None = None,
+    as_json: bool = False,
+    output_format: str = "table",
 ) -> None:
     recorder = OperationRecorder.open(get_settings())
+    is_json = as_json or output_format == OutputFormat.JSON.value
+    quiet_output = is_json or output_format == OutputFormat.ID.value
     try:
-        async with FlowApiClient(profile_dir=profile_dir, headless=headless) as client:
+        async with FlowApiClient(profile_dir=profile_dir) as client:
             source_ids = [r.workflow_id for r in refs]
             scene_obj = await client.create_scene(project_id=project_id, workflow_ids=source_ids)
             scene_obj = await _apply_trims(client, scene_obj, project_id, refs)
-            _render(scene_obj)
+            if not quiet_output:
+                _render(scene_obj)
             # Persist the compose FIRST (non-blocking) so a render failure below
             # is recoverable: the clips' media ids + trims are in the catalog and
             # the extended video can be re-rendered without re-composing.
@@ -212,16 +240,22 @@ async def _run_create(
                     error=str(exc),
                     scene_id=scene_obj.scene_id,
                 )
-                console.print(
-                    f"[yellow]Scene created but not recorded locally:[/yellow] {escape(str(exc))}"
-                )
+                if not quiet_output:
+                    console.print(
+                        "[yellow]Scene created but not recorded locally:[/yellow] "
+                        f"{escape(str(exc))}"
+                    )
+            target: Path | None = None
             if output is not None:
                 # Server-side concat into ONE extended .mp4 (credit-free, no ffmpeg).
                 # If this raises, the compose above is already persisted.
                 inputs = list(scene_obj.to_concat_inputs())
-                with console.status("[bold]Rendering extended video…[/bold] (up to ~3 min)"):
+                if quiet_output:
                     target = await client.concatenate_scene(inputs, out_path=output)
-                console.print(f"[bold green]Wrote extended video:[/bold green] {target}")
+                else:
+                    with console.status("[bold]Rendering extended video…[/bold] (up to ~3 min)"):
+                        target = await client.concatenate_scene(inputs, out_path=output)
+                    console.print(f"[bold green]Wrote extended video:[/bold green] {target}")
                 if scene_row_id is not None:
                     try:
                         recorder.record_scene_output(
@@ -233,10 +267,52 @@ async def _run_create(
                             error=str(exc),
                             scene_id=scene_obj.scene_id,
                         )
+            if output_format == OutputFormat.ID.value:
+                click.echo(scene_obj.scene_id)
+                return
+            if is_json:
+                json_output.emit(
+                    {
+                        "status": "ok",
+                        "scene_id": scene_obj.scene_id,
+                        "project_id": project_id,
+                        "output": str(target) if target is not None else None,
+                    }
+                )
     finally:
         recorder.close()
 
 
-async def _run_show(*, profile_dir: Path, headless: bool, scene_id: str, project_id: str) -> None:
-    async with FlowApiClient(profile_dir=profile_dir, headless=headless) as client:
-        _render(await client.get_scene_workflows(scene_id, project_id=project_id))
+async def _run_show(
+    *,
+    profile_dir: Path,
+    scene_id: str,
+    project_id: str,
+    as_json: bool = False,
+    output_format: str = "table",
+) -> None:
+    async with FlowApiClient(profile_dir=profile_dir) as client:
+        with free_read():  # `scene show` only reads; the create read-back stays unmarked
+            scene_obj = await client.get_scene_workflows(scene_id, project_id=project_id)
+        if output_format == OutputFormat.ID.value:
+            click.echo(scene_id)
+            return
+        if as_json or output_format == OutputFormat.JSON.value:
+            json_output.emit(
+                {
+                    "status": "ok",
+                    "scene_id": scene_obj.scene_id,
+                    "workflows": [
+                        {
+                            "workflow_id": w.workflow_id,
+                            "position": w.metadata.position,
+                            "start_time": w.metadata.start_time,
+                            "end_time": w.metadata.end_time,
+                            "total_duration": w.metadata.total_duration,
+                        }
+                        for w in scene_obj.workflows
+                    ],
+                }
+            )
+            return
+        _render(scene_obj)

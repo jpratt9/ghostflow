@@ -4,7 +4,7 @@
 Three channels install from this repo: Claude Code (`.claude-plugin/marketplace.json`),
 Codex (`.codex-plugin/plugin.json`) and ChatGPT desktop (`.agents/plugins/marketplace.json`).
 All three used to point at the repo root or at `skills/`, which holds this project's own
-development lifecycle — `release`, `check`, `pr-council-review`, `doc-review`. Those
+development lifecycle — `release`, `check`, `pr-council-review`, `sonar`, `doc-review`. Those
 are useless to a user driving Google Flow and actively misleading to their agent, and two of
 the three channels were shipping them already.
 

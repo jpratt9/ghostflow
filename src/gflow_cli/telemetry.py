@@ -18,6 +18,7 @@ import time
 import traceback
 from collections.abc import Iterable, Sequence
 from contextlib import closing
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -49,24 +50,27 @@ def _debug(event: str, **kw: str) -> None:
 _RETAIN_WEEKS = 53
 _TRANSITION_WINDOW_S = 30 * 60
 DB_FILE = "telemetry.db"
+CANONICAL_PATH_ATTR = "gflow_canonical_path"
+ARGV_META = "telemetry_argv"  # ctx.meta key: the root's argv, kept by CountingGroup
 OFF_FILE = "telemetry.off"
 CONSENT_FILE = "telemetry.consent"
 SCHEMA = 1
-NOTICE_VERSION = 2
+NOTICE_VERSION = 4
 NOTICE_TEXT = (
     "gflow sends weekly usage totals to improve it, and we share overall figures publicly and "
     "with\n"
-    "sponsors. Commands, flag names, models, error codes, and your country as a total. No ID, "
-    "prompts,\n"
-    "paths or account details. Each report is added to totals and discarded.\n"
+    "sponsors. Commands, flag names, models, browser engine, image transport, the Flow site used,\n"
+    "error codes, and your country as a total. No ID, prompts, paths or account details. Each\n"
+    "report is added to totals and discarded.\n"
     "Turn it off: gflow telemetry off, or set GFLOW_CLI_TELEMETRY=0\n"
     "See exactly what is sent: gflow telemetry show. Full notice: gflow docs TELEMETRY"
 )
 NOTICE_TEXT_CONSENT = (
     "gflow can send weekly usage totals to help improve it; overall figures are shared publicly "
     "and "
-    "with sponsors. Commands, flag names, models, error codes, and your country as a total. No ID, "
-    "prompts, paths or account details. Each report is added to totals and discarded.\n"
+    "with sponsors. Commands, flag names, models, browser engine, image transport, the Flow site "
+    "used, error codes, and your country as a total. No ID, prompts, paths or account details. "
+    "Each report is added to totals and discarded.\n"
     "In your region nothing is sent unless you agree: gflow telemetry on (undo: gflow telemetry "
     "off)\n"
     "See exactly what would be sent: gflow telemetry show. Full notice: gflow docs TELEMETRY"
@@ -297,13 +301,27 @@ def set_consent() -> None:
     path = _resolve_home() / CONSENT_FILE
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(datetime.now(UTC).isoformat(), encoding="utf-8")
+        # The notice version rides along: consent to an older notice is not consent (#1326).
+        path.write_text(f"{datetime.now(UTC).isoformat()}\n{NOTICE_VERSION}", encoding="utf-8")
     except OSError as exc:
         from gflow_cli.errors import ConfigurationError
 
         raise ConfigurationError(
             detail=f"Could not write telemetry preference at {path}: {exc}"
         ) from exc
+
+
+def consent_at() -> datetime | None:
+    """When upload consent was given to the CURRENT notice; None when absent, unreadable, or
+    given to an earlier notice version."""
+    try:
+        stamp, *version = (_resolve_home() / CONSENT_FILE).read_text(encoding="utf-8").split()
+        if version != [str(NOTICE_VERSION)]:
+            return None
+        at = datetime.fromisoformat(stamp)
+    except (OSError, ValueError):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
 
 
 def _meta() -> dict[str, str]:
@@ -333,7 +351,7 @@ def upload_disabled_reason() -> str | None:
             return "server stopped uploads"
         if meta.get("notice_seen_version") != str(NOTICE_VERSION):
             return "notice not shown yet"
-        if consent_region() and not (_resolve_home() / CONSENT_FILE).exists():
+        if consent_region() and consent_at() is None:
             return "consent needed in your region: run gflow telemetry on"
         return None
     except Exception:  # noqa: BLE001 - any uncertain upload state stays off
@@ -424,6 +442,76 @@ def _connect(home: Path) -> sqlite3.Connection:
     return con
 
 
+#: What the run that launched a browser observed (#1326): its engine and the Flow host
+#: served. Stored, not counted, so a route read twice still counts once per command.
+#: A CLI process runs one command, so it uses one process-wide dict. A long-lived MCP
+#: server runs tool calls and queued jobs concurrently: each opens its own scope
+#: (`begin_run`), and the dict, being mutated rather than replaced, is shared with the
+#: tasks and threads that scope spawns.
+_PROCESS_FACTS: dict[str, str] = {}
+_RUN_FACTS: ContextVar[dict[str, str] | None] = ContextVar("gflow_run_facts", default=None)
+_ENGINES = frozenset({"playwright", "patchright"})
+_HOSTS = {"labs": "labs", "migrated": "flow"}
+_TRANSPORTS = frozenset({"direct", "ui", "api"})
+
+
+def _facts() -> dict[str, str]:
+    scoped = _RUN_FACTS.get()
+    return _PROCESS_FACTS if scoped is None else scoped
+
+
+def begin_run() -> Token[dict[str, str] | None]:
+    """Give one MCP tool call or queued job its own facts; reset the token when it ends."""
+    return _RUN_FACTS.set({})
+
+
+def end_run(token: Token[dict[str, str] | None]) -> None:
+    _RUN_FACTS.reset(token)
+
+
+def note_engine(engine: str) -> None:
+    """Note the browser engine a run launched (closed enum: anything else is ``other``)."""
+    _facts()["engine"] = engine if engine in _ENGINES else "other"
+
+
+def note_host(kind: str | None) -> None:
+    """Note the Flow host a run was served, as ``flow_host_kind`` classifies ``page.url``.
+
+    An unclassifiable URL keeps any earlier observation; none at all reads ``unknown``."""
+    if kind in _HOSTS:
+        _facts()["host"] = _HOSTS[kind]
+
+
+def served_host() -> str | None:
+    """The host noted for this run (``labs`` or ``flow``), or ``None`` when none was observed."""
+    return _facts().get("host")
+
+
+def note_transport(kind: str) -> None:
+    """Note the image transport used (closed enum; anything else is ``other``)."""
+    _facts()["transport"] = kind if kind in _TRANSPORTS else "other"
+
+
+def _take_run_facts() -> list[tuple[str, str]]:
+    """The noted facts as counter keys, cleared so the next run starts empty."""
+    facts = _facts()
+    noted = dict(facts)  # snapshot, then clear: a concurrent clear cannot raise here
+    facts.clear()  # a host noted without a launch must not carry into a later run
+    out: list[tuple[str, str]] = []
+    if "engine" in noted:
+        out.append(("engine", noted["engine"]))
+        out.append(("host", noted.get("host", "unknown")))
+    if "transport" in noted:
+        out.append(("transport", noted["transport"]))
+    return out
+
+
+def flush_run_facts(surface: Literal["cli", "mcp"]) -> None:
+    """Count a job's noted facts where no ``record()`` follows (the queued-job worker)."""
+    for kind, key in _take_run_facts():
+        record_counter(surface, kind, key)
+
+
 def record(
     surface: Literal["cli", "mcp"],
     command: str,
@@ -433,13 +521,16 @@ def record(
 ) -> None:
     """Count one command invocation. Silent on every failure (lossy under contention)."""
     try:
+        # Taken before the off-gate: a run made while telemetry is off must not be counted
+        # after it is turned on (#1326).
+        run_facts = _take_run_facts()
         if killed() or opted_out():
             return
         home = _resolve_home()
         home.mkdir(parents=True, exist_ok=True)
         now = datetime.now(UTC)
         week = iso_week(now)
-        keys = [("command", command)]
+        keys = [("command", command), *run_facts]
         keys += [("flag", f"{command} {f}") for f in flags]
         keys += [("exit", f"{command} {outcome}"), ("duration", f"{command} {_bucket(duration_s)}")]
         with closing(_connect(home)) as con, con:
@@ -557,9 +648,15 @@ def _option_for_arg(group: click.Group, arg: str) -> click.Option | None:
 
 def _option_argv_width(group: click.Group, arg: str) -> int:
     option = _option_for_arg(group, arg)
-    if option and option.nargs and "=" not in arg:
+    # A flag takes no value, though Click reports nargs=1 for it (#1209).
+    if option and not option.is_flag and not option.count and option.nargs and "=" not in arg:
         return option.nargs + 1
     return 1
+
+
+def command_name(root: click.Group, argv: Sequence[str]) -> str:
+    """The command *argv* runs, as telemetry records it: an alias as its own command."""
+    return _command_path(root, argv)[0]
 
 
 def _command_path(root: click.Group, argv: Sequence[str]) -> tuple[str, click.Command]:
@@ -577,7 +674,7 @@ def _command_path(root: click.Group, argv: Sequence[str]) -> tuple[str, click.Co
         command = group.commands.get(arg)
         if command is None:
             break
-        path.append(arg)
+        path.append(command.name or arg)  # an alias (`video gen`) counts as its command
         index += 1
         if not isinstance(command, click.Group):
             leaf = command
@@ -589,16 +686,24 @@ def _command_path(root: click.Group, argv: Sequence[str]) -> tuple[str, click.Co
     if not path:
         command_name = "gflow" if root.name in (None, "main") else root.name
         return command_name, root
-    return " ".join(path), leaf
+    # A CLI alias can also live under a different parent (e.g. generations show).
+    return getattr(leaf, CANONICAL_PATH_ATTR, " ".join(path)), leaf
 
 
 def _option_aliases(leaf: click.Command) -> dict[str, str]:
+    """Each option name -> its long form; ``--no-x`` stays itself, since it means the opposite."""
     options = [p for p in leaf.params if isinstance(p, click.Option)]
     return {
-        name: next((o for o in opt.opts if o.startswith("--")), opt.opts[0])
+        name: next((o for o in names if o.startswith("--")), names[0])
         for opt in options
-        for name in opt.opts + opt.secondary_opts
+        for names in (opt.opts, opt.secondary_opts)
+        for name in names
     }
+
+
+def recordable_flags(command: click.Command) -> frozenset[str]:
+    """Every flag name ``leaf_and_flags`` can record for *command*."""
+    return frozenset(_option_aliases(command).values())
 
 
 def _used_flag_names(argv: Sequence[str], aliases: dict[str, str]) -> list[str]:
@@ -622,11 +727,11 @@ class CountingGroup(click.Group):
     """Click root group that records command names and registered flag names."""
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        ctx.meta["telemetry_argv"] = list(args)
+        ctx.meta[ARGV_META] = list(args)
         return super().parse_args(ctx, args)
 
     def invoke(self, ctx: click.Context) -> object:
-        argv = ctx.meta.get("telemetry_argv", [])
+        argv = ctx.meta.get(ARGV_META, [])
         command, flags = leaf_and_flags(self, argv)
         started = time.monotonic()
         outcome = "0"
@@ -831,15 +936,15 @@ def _detect_storage() -> str:
 
 
 def _catalog_db_path() -> Path:
-    if env := os.environ.get("GFLOW_CLI_DB_PATH"):
-        return Path(env)
+    from gflow_cli import paths
+
+    if env := paths.env_db_path():
+        return env
     try:
         from gflow_cli.config import get_settings
 
         return get_settings().resolved_db_path()
     except Exception:
-        from gflow_cli import paths
-
         return paths.database_path(_resolve_home())
 
 
@@ -856,6 +961,9 @@ def _report_counter_targets() -> dict[str, Any]:
         "transitions": {},
         "crashes": {},
         "mcp_clients": {},
+        "engines": {},
+        "hosts": {},
+        "transports": {},
         "tools": tools,
         "nested": {"flag": flags, "exit": exits, "duration": durations, "tool": tools},
     }
@@ -902,8 +1010,15 @@ def _add_scalar_counter(
     elif kind == "crash":
         values = targets["crashes"].setdefault(surface, {})
         values[key] = values.get(key, 0) + count
-    elif kind == "client":
-        values = targets["mcp_clients"]
+    elif kind in ("client", "engine", "host", "transport"):
+        values = targets[
+            {
+                "client": "mcp_clients",
+                "engine": "engines",
+                "host": "hosts",
+                "transport": "transports",
+            }[kind]
+        ]
         values[key] = values.get(key, 0) + count
 
 
@@ -921,6 +1036,72 @@ def _report_counters(home: Path, week: str) -> dict[str, Any]:
         _debug("telemetry_report_counters_failed", error=type(exc).__name__)
     targets.pop("nested")
     return targets
+
+
+_IMAGE_MODES = frozenset({"t2i", "i2i", "edit"})
+_VIDEO_MODES = frozenset({"t2v", "i2v", "r2v", "extend"})
+_GENERATION_MODES = _IMAGE_MODES | _VIDEO_MODES
+
+
+def _gen_bucket(count: int) -> str:
+    if count <= 0:
+        return "0"
+    if count <= 10:
+        return "1-10"
+    if count <= 50:
+        return "11-50"
+    if count <= 250:
+        return "51-250"
+    return "251+"
+
+
+def _active_days_bucket(days: int) -> str:
+    if days <= 0:
+        return "0"
+    if days == 1:
+        return "1"
+    if days <= 3:
+        return "2-3"
+    if days <= 5:
+        return "4-5"
+    return "6-7"
+
+
+def _surface_summary(commands: dict[str, dict[str, int]]) -> str:
+    has_cli = bool(commands.get("cli"))
+    has_mcp = bool(commands.get("mcp"))
+    if has_cli and has_mcp:
+        return "both"
+    if has_cli:
+        return "cli"
+    if has_mcp:
+        return "mcp"
+    return "none"
+
+
+def _media_mix(modes: dict[str, int]) -> str:
+    has_image = any(modes.get(m, 0) > 0 for m in _IMAGE_MODES)
+    has_video = any(modes.get(m, 0) > 0 for m in _VIDEO_MODES)
+    if has_image and has_video:
+        return "both"
+    if has_image:
+        return "image_only"
+    if has_video:
+        return "video_only"
+    return "none"
+
+
+def _parse_utc_started_at(started_at: object) -> datetime | None:
+    """Parse an ISO timestamp string and normalize it to UTC."""
+    if not isinstance(started_at, str) or not started_at:
+        return None
+    try:
+        dt = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _catalog_known_values() -> tuple[set[str], set[str], set[str], set[str]]:
@@ -953,30 +1134,30 @@ def _count_catalog_value(
 
 def _add_catalog_operation(
     operation: Any,
-    week: str,
     known: tuple[set[str], set[str], set[str], set[str]],
     targets: dict[str, dict[str, int]],
 ) -> None:
-    started_at = operation["started_at"]
-    if not started_at:
-        return
-    try:
-        if iso_week(datetime.fromisoformat(started_at.replace("Z", "+00:00"))) != week:
-            return
-    except Exception:
-        return
     _count_catalog_value(targets["modes"], operation["mode"], known[1], include_missing=True)
     _count_catalog_value(targets["outcomes"], operation["status"], known[2], include_missing=True)
     _count_catalog_value(targets["models"], operation["model"], known[0])
     _count_catalog_value(targets["aspects"], operation["aspect_ratio"], known[3])
 
 
-def _catalog_counts(week: str, path: Path) -> dict[str, dict[str, int]]:
+def _catalog_summary(
+    week: str, path: Path
+) -> tuple[dict[str, dict[str, int]], int, int, dict[str, int], dict[str, dict[str, int]]]:
+    """Return catalog totals and API model/outcome totals for one ISO week."""
+    from gflow_cli.services.image_ports import GEMINI_PROFILE
+
     targets: dict[str, dict[str, int]] = {
         name: {} for name in ("models", "modes", "aspects", "outcomes")
     }
+    api_targets: dict[str, dict[str, int]] = {"models": {}, "outcomes": {}}
+    gen_count = 0
+    active_dates: set[str] = set()
+    succeeded_modes: dict[str, int] = {}
     if not path.is_file():
-        return targets
+        return targets, gen_count, 0, succeeded_modes, api_targets
     try:
         from gflow_cli.data.store import DataStore
 
@@ -986,22 +1167,41 @@ def _catalog_counts(week: str, path: Path) -> dict[str, dict[str, int]]:
         week_end = week_start + timedelta(days=7)
         with DataStore.open_readonly(path) as store:
             rows = store.conn.execute(
-                "SELECT model, mode, aspect_ratio, status, started_at FROM operations "
+                "SELECT model, mode, aspect_ratio, status, started_at, profile_name "
+                "FROM operations "
                 "WHERE started_at >= ? AND started_at < ?",
-                (week_start.isoformat(), week_end.isoformat()),
+                (
+                    (week_start - timedelta(days=1)).isoformat(),
+                    (week_end + timedelta(days=1)).isoformat(),
+                ),
             ).fetchall()
         for operation in rows:
-            _add_catalog_operation(operation, week, known, targets)
+            dt_utc = _parse_utc_started_at(operation["started_at"])
+            if dt_utc is None or iso_week(dt_utc) != week:
+                continue
+            _add_catalog_operation(operation, known, targets)
+            if operation["profile_name"] == GEMINI_PROFILE:
+                _count_catalog_value(api_targets["models"], operation["model"], known[0])
+                _count_catalog_value(
+                    api_targets["outcomes"], operation["status"], known[2], include_missing=True
+                )
+            mode = operation["mode"]
+            if mode in _GENERATION_MODES and operation["status"] == "succeeded":
+                gen_count += 1
+                active_dates.add(dt_utc.date().isoformat())
+                succeeded_modes[mode] = succeeded_modes.get(mode, 0) + 1
     except Exception as exc:  # noqa: BLE001
         _debug("telemetry_report_catalog_failed", error=type(exc).__name__)
-    return targets
+    return targets, gen_count, len(active_dates), succeeded_modes, api_targets
 
 
 def build_report(week: str) -> dict[str, object]:
     """Assemble the weekly usage report for one ISO week."""
     home = _resolve_home()
     counters = _report_counters(home, week)
-    catalog = _catalog_counts(week, _catalog_db_path())
+    catalog, gen_count, active_days, succeeded_modes, api_catalog = _catalog_summary(
+        week, _catalog_db_path()
+    )
     return {
         "schema": SCHEMA,
         "report_id": (
@@ -1027,4 +1227,18 @@ def build_report(week: str) -> dict[str, object]:
         "mcp_clients": counters["mcp_clients"],
         "crashes": counters["crashes"],
         "tools": counters["tools"],
+        "gen_bucket": _gen_bucket(gen_count),
+        "active_days": _active_days_bucket(active_days),
+        "surface": _surface_summary(counters["commands"]),
+        "media_mix": _media_mix(succeeded_modes),
+        # Sent only when non-empty: an endpoint older than #1326 rejects the keys.
+        **{k: counters[k] for k in ("engines", "hosts", "transports") if counters[k]},
+        **{
+            field: {"api": api_catalog[key]}
+            for field, key in (
+                ("transport_models", "models"),
+                ("transport_outcomes", "outcomes"),
+            )
+            if api_catalog[key]
+        },
     }

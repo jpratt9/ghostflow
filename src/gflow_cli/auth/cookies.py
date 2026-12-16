@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -10,10 +12,11 @@ from typing import TYPE_CHECKING, Any, cast
 import structlog
 
 from gflow_cli.browser_manager import (
-    channel_for_profile,
+    ensure_profile_engine_compatible,
+    launch_browser_identity,
     profile_in_use_error,
 )
-from gflow_cli.config import get_settings
+from gflow_cli.config import BrowserEngine, get_settings
 from gflow_cli.errors import SecurityError
 from gflow_cli.paths import get_cookies_path
 from gflow_cli.profile_lease import ProfileLease
@@ -156,11 +159,15 @@ def _get_chrome_cookies3(profile_dir: Path) -> ChromeCookieSnapshot:
 
 async def _get_chrome_cookies_playwright(profile_dir: Path) -> ChromeCookieSnapshot:
     """Slow path: extract cookies through a marker-gated Chrome Playwright context."""
-    channel = channel_for_profile(profile_dir)
-    if channel != "chrome":
+    # The gate is about the profile: was it written by a Chrome-like browser? A configured
+    # CHROME_BINARY answers that on its own, because channel="chrome" resolves to Google
+    # Chrome alone and the marker is only written by that path.
+    identity = launch_browser_identity(profile_dir)
+    if identity.get("channel") != "chrome" and identity.get("executable_path") is None:
         msg = (
             "Chrome-strategy marker missing for Playwright fallback. "
-            "Re-run `gflow auth login --browser chrome` to rewrite the profile marker."
+            "Re-run `gflow auth login --browser chrome` to rewrite the profile marker, "
+            "or set CHROME_BINARY to the browser you signed in with."
         )
         raise SecurityError(
             msg,
@@ -176,6 +183,12 @@ async def _get_chrome_cookies_playwright(profile_dir: Path) -> ChromeCookieSnaps
     from .strategies import async_playwright
 
     async with ProfileLease(profile_dir), async_playwright() as pw:
+        await asyncio.to_thread(
+            ensure_profile_engine_compatible,
+            profile_dir,
+            identity.get("channel"),
+            executable_path=identity.get("executable_path"),
+        )
         # clip_fixer's stealth Chrome off-screen, in place of a headless launch.
         stealth = StealthChrome()
         try:
@@ -211,17 +224,74 @@ async def _get_chrome_cookies_playwright(profile_dir: Path) -> ChromeCookieSnaps
     )
 
 
+# macOS: browser_cookie3 raises a Keychain prompt per read and cannot decrypt our jar.
+_SKIP_DIRECT_READ = sys.platform == "darwin"
+
+
+def _macos_store_is_missing(profile_dir: Path) -> bool:
+    """Check the macOS cookie store before the headless read; True when there is none.
+
+    #796: Chrome razes a store it cannot read, so a corrupt one must not reach it. A
+    non-SQLite header or a malformed body raises ``sqlite3.DatabaseError``, as the
+    browser_cookie3 read did before Chrome launched. A store this process cannot open,
+    or one another process holds locked, is left to the headless read: that is what the
+    direct read did, and its profile lease reports a running Chrome by name.
+    """
+    try:
+        cookies_file = get_cookies_path(profile_dir)
+    except FileNotFoundError:
+        return True
+    try:
+        with open(cookies_file, "rb") as jar:
+            header = jar.read(16)
+    except OSError:
+        logger.info("cookie_store_unreadable_falling_back", profile=str(profile_dir))
+        return False
+    if not header:  # an empty store is a fresh profile: Chrome initialises it
+        return False
+    if header != b"SQLite format 3\x00":
+        raise sqlite3.DatabaseError("file is not a database")
+    uri = f"{cookies_file.resolve().as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2)
+        try:
+            # quick_check decodes every record; count(*) passes a store with corrupt rows.
+            verdict = conn.execute("PRAGMA quick_check").fetchone()
+        finally:
+            conn.close()
+        if not verdict or verdict[0] != "ok":
+            raise sqlite3.DatabaseError("cookie store failed its integrity check")
+    except sqlite3.OperationalError:
+        # Locked or busy (a running Chrome), not corrupt: let the lease say so.
+        logger.info("cookie_store_busy_falling_back", profile=str(profile_dir))
+    return False
+
+
 async def get_chrome_cookie_snapshot(profile_dir: Path) -> ChromeCookieSnapshot:
     """Return the Chrome cookies needed by the Flow session probe.
 
     Strategy:
     1. browser_cookie3 direct SQLite read, with httpx cookies filtered to labs.google.
     2. marker-gated Playwright fallback when browser-cookie3 reports decryption failure.
+
+    On macOS step 1 is skipped: browser_cookie3 fetches "Chrome Safe Storage" from the
+    Keychain (a password prompt on every call) and then fails to decrypt this profile's
+    jar anyway, so the Playwright read is the one that decrypts there. Same reason
+    ``wire_reads`` is off by default on macOS.
     """
+    if _SKIP_DIRECT_READ:
+        # Off the event loop: a store Chrome holds locked waits out the busy timeout.
+        if await asyncio.to_thread(_macos_store_is_missing, profile_dir):
+            return ChromeCookieSnapshot(httpx_cookies={}, google_session=False)
+        return await _get_chrome_cookies_playwright(profile_dir=profile_dir)
     try:
         return _get_chrome_cookies3(profile_dir=profile_dir)
-    except PermissionError:
-        logger.info("cookie_decryption_failed_falling_back_to_playwright", profile=str(profile_dir))
+    except PermissionError as exc:
+        logger.info(
+            "cookie_decryption_failed_falling_back_to_playwright",
+            profile=str(profile_dir),
+            error=type(exc.__cause__ or exc).__name__,  # the class only, never its text
+        )
         return await _get_chrome_cookies_playwright(profile_dir=profile_dir)
 
 
@@ -248,6 +318,9 @@ def _domain_match(domain: str) -> bool:
     if domain.startswith("."):
         return f".{_WIRE_HOST}".endswith(domain)
     return _WIRE_HOST == domain
+
+
+sent_to_flow_host = _domain_match
 
 
 def read_cookies_for(profile_dir: Path) -> list[tuple[str, str]]:

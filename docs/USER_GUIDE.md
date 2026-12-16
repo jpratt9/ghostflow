@@ -50,8 +50,8 @@ uv tool install gflow-cli
 ```
 
 Both install `gflow` (and a `flow` alias) globally for your user. Later, `gflow update`
-upgrades in place through whichever installer you used, and every command shows a banner
-when a newer release is on PyPI — see [USAGE § `gflow update`](USAGE.md#gflow-update).
+upgrades in place through whichever installer you used, and every other command shows a
+banner when a newer release is on PyPI — see [USAGE § `gflow update`](USAGE.md#gflow-update).
 
 ### 1.2 One-time browser dependency
 
@@ -80,7 +80,7 @@ strategy — and generation then fails fast on that profile. See
 A browser window opens (real Chrome where it's installed). Sign in to the Google account you use for Flow. **Solve any captchas Google shows you** — `gflow-cli` cannot solve them; that's intentional (anti-bot detection). Keep going until the Flow dashboard loads; **gflow detects the completed sign-in and closes the window for you**, then prints the verified account in your terminal. Closing the window yourself works too.
 
 Your session is saved under (one of):
-- Windows: `%LOCALAPPDATA%\gflow-cli\profile_default\`
+- Windows: `%LOCALAPPDATA%\ffroliva\gflow-cli\profile_default\`
 - macOS: `~/Library/Application Support/gflow-cli/profile_default/`
 - Linux: `~/.local/share/gflow-cli/profile_default/` (XDG)
 
@@ -94,7 +94,15 @@ gflow auth status
 
 Expected: `Flow session verified as <your account>.` and exit code 0 — the command probes the live Flow session (no browser, no credits). If it exits 1, follow the printed hint (usually re-run `gflow auth login`).
 
-You're done. Skip to [Journey 2](#journey-2--your-first-video-single-t2v).
+You're done. Skip to [Journey 2](#journey-2--your-first-video-single-t2v). If PyPI, the Chromium download or Google is not reachable directly, read section 1.5 first.
+
+### 1.5 Behind a proxy or a package mirror
+
+Use this section only if PyPI, the Chromium download or Google is not reachable directly. gflow-cli adds no regional access: Google Flow works only where Google offers it ([Where you can use Google Flow](https://support.google.com/flow/answer/16353544)).
+
+- **Package mirrors.** Point uv at a mirror's simple index: `uv tool install --default-index <mirror-index-url> gflow-cli` (pip: `pip install -i <mirror-index-url> gflow-cli`). The browser-install step resolves gflow-cli through uv as well, so pass the same flag: `uv tool run --default-index <mirror-index-url> --from gflow-cli playwright install chromium`. Playwright reads `PLAYWRIGHT_DOWNLOAD_HOST` for the one-time Chromium download. Use a mirror you trust: it supplies the code you install and the browser you sign in to Google with, and gflow-cli does not test or endorse any mirror.
+- **Browser proxy.** Before the first sign-in, set `GFLOW_CLI_BROWSER_PROXY=http://127.0.0.1:<port>` in `$GFLOW_CLI_HOME/.env` or `./.env`, and set `HTTPS_PROXY` to the same address for gflow's own HTTP calls. Sign in, renew and generate through the same proxy exit ([ACCOUNT_SAFETY](ACCOUNT_SAFETY.md#what-it-deliberately-does-not-do)). The proxy must not ask for a password. Values, MCP clients and the full rules: [CONFIGURATION](CONFIGURATION.md#gflow_cli_browser_proxy).
+- **Slower credit reads.** Under any proxy, `gflow credits user` reads the balance through the browser. `gflow doctor` shows `env.browser_proxy`.
 
 ---
 
@@ -106,10 +114,12 @@ gflow video t2v "a hot air balloon over Tokyo at sunrise"
 
 What happens:
 
-1. `gflow-cli` reuses the saved Playwright session — no browser opens (headless).
-2. It creates an ephemeral Flow project, mints a reCAPTCHA Enterprise token via the live page, POSTs to `aisandbox-pa.googleapis.com/v1/video:batchAsyncGenerateVideoText` (see [`samples/README.md`](../samples/README.md) for the captured request/response shapes).
-3. Polls the operation every ~5 seconds via `POST /v1/video:batchCheckAsyncVideoGenerationStatus` until a terminal status.
+1. `gflow-cli` reuses the saved Chrome profile. For a measured request shape (text-to-video at measured settings is one), Chrome starts headless only to mint the reCAPTCHA token, and the request goes to Flow over direct HTTP. Other shapes drive Flow's UI, headless where that was measured and headed otherwise; [BROWSER_MODES](BROWSER_MODES.md) lists every command, and `--browser-visibility headed` (or `GFLOW_CLI_BROWSER_VISIBILITY=headed`) shows the window.
+2. Without `--project` it creates a scratch Flow project and submits the generation.
+3. It polls the operation until a terminal status.
 4. Downloads the resulting `.mp4` to a date-partitioned path under `$GFLOW_CLI_OUTPUT_DIR/videos/<YYYY-MM-DD>/`.
+
+With `--json`, the result reports the path taken: `route` (`direct` or `ui`), `visibility` (`headless` or `headed`) and `retried`.
 
 **Typical wall-clock:** 60–180 seconds for an 8-second Veo clip. Imagen image jobs (`gflow image t2i` / `i2i`) finish in 10–30 seconds — closer to a single shot.
 
@@ -206,16 +216,16 @@ gflow image t2i "a peaceful mountain lake at dawn" -n 4 --model nano-pro
 What happens:
 
 1. One shared `batch_id` is minted.
-2. Four parallel POSTs to `batchGenerateImages`, each with its own random seed and a freshly-minted reCAPTCHA token (the tokens are single-use — minting per-shot is required).
+2. Each image gets its own random seed, and each submit carries a freshly minted reCAPTCHA token (tokens are single-use). `nano-pro` at count 4 is not a measured shape, so this run drives Flow's UI; with `nano2` (the 5 measured direct aspects: 9:16, 16:9, 1:1, 4:3, 3:4; count 1-4) Chrome runs headless only for the mint and one direct HTTP request carries all four seeds ([BROWSER_MODES](BROWSER_MODES.md)).
 3. Four signed `fifeUrl` responses arrive (each is a CDN URL on `flow-content.google` valid for ~5 minutes).
 4. Four files land at `$GFLOW_CLI_OUTPUT_DIR/images/<YYYY-MM-DD>/<media_name>_1.png` through `_4.png`.
 
 **Model aliases:**
 - `nano2` → `NARWHAL` (Nano Banana 2; default, fastest — on `flow.google.com` it selects Nano Banana 2.1, which replaced it there, #958)
-- `nano-pro` → `GEM_PIX_2` (Nano Banana Pro; higher quality)
+- `nano-pro` → `GEM_PIX_2` (Nano Banana Pro; higher quality; Flow lists 2026-12-22 as its retirement date)
 - `image4` → `IMAGEN_3_5` (Imagen 4; photoreal lean)
 
-**Aspect ratios:** `9:16` (default), `16:9`, `1:1`, `4:3`, `3:4`.
+**Aspect ratios:** `9:16` (default), `16:9`, `1:1`, `4:3`, `3:4`, plus Flow's 9 aspect-dropdown ratios (`8:1`, `4:1`, `21:9`, `3:2`, `5:4`, `1:8`, `1:4`, `2:3`, `4:5`; UI-routed on `flow.google.com`).
 
 **Custom output dir:**
 
@@ -242,10 +252,10 @@ gflow image i2i "make it stormy" --ref ./hero.png
 ### 5.2 Reuse a previously-uploaded asset
 
 ```bash
-gflow image upload ./hero.png
+gflow image upload ./hero.png --project <project-id>
 # → ddb6ef97-262d-49f4-8269-4a28c0fae6a2
 
-gflow image i2i "now at sunset" --ref ddb6ef97-262d-49f4-8269-4a28c0fae6a2
+gflow image i2i "now at sunset" --ref ddb6ef97-262d-49f4-8269-4a28c0fae6a2 --project <project-id>
 ```
 
 `--ref` accepts EITHER a local path OR a 32-char hex UUID (with hyphens) — `gflow-cli` classifies by regex and skips the upload if it's already a UUID.
@@ -456,8 +466,8 @@ Costs are not published by Google. The numbers below are **rough observations fr
 
 | Command | Rough cost (Ultra) | Notes |
 |---|---|---|
-| `gflow video t2v "..."` (Veo 3.1 Fast, ~8 s clip) | ~1 credit / clip | Most expensive surface. |
-| `gflow video i2v IMAGE "..."` (Veo 3.1 Fast, ~8 s clip) | ~1 credit / clip | Same as t2v in practice. |
+| `gflow video t2v "..."` (measured on Veo 3.1 Fast, ~8 s clip) | ~1 credit / clip | Most expensive surface. |
+| `gflow video i2v IMAGE "..."` (Veo 3.1 Lite, ~8 s clip) | ~1 credit / clip | Same as t2v in practice. |
 | `gflow image upload PATH` | 0 Veo credits | Asset upload is free. |
 | `gflow image t2i "..." --model nano2 -n 1` | Separate image quota | Uses that model's daily image allowance, not the displayed Veo balance. |
 | `gflow image t2i "..." --model nano-pro -n 1` | Separate image quota | Uses that model's daily image allowance. |
@@ -499,25 +509,25 @@ A `--dry-run` flag that validates prompts + estimates cost without making any pa
 
 You want to feed `gflow-cli`'s output into `ffmpeg`, a CMS, or another automation step.
 
-### 11.1 Explicit output path with `-o` / `--output`
+### 11.1 Explicit output path with `--out-file`
 
-Pass `-o` / `--output` to land the generated file directly at a custom destination:
+Pass `--out-file` to land the generated file directly at a custom destination:
 
 ```bash
 # Save directly to a specific file (auto-creates parent directories)
-gflow image t2i "cinematic hero scene" -o ./assets/hero.png
-gflow video t2v "sunset over ocean" -o ./render/clip.mp4
+gflow image t2i "cinematic hero scene" --out-file ./assets/hero.png
+gflow video t2v "sunset over ocean" --out-file ./render/clip.mp4
 
 # Multi-count generations automatically receive _1, _2 stem suffixes
-gflow image t2i "concept art" -n 2 -o ./concepts/art.png
+gflow image t2i "concept art" -n 2 --out-file ./concepts/art.png
 # → ./concepts/art_1.png and ./concepts/art_2.png
 ```
 
-Silent overwrite semantics: `-o` overwrites any existing file at the target path. Extension correction: if `-o asset.jpg` receives a PNG payload, `gflow` corrects the output key extension appropriately.
+Silent overwrite semantics: `--out-file` overwrites any existing file at the target path. Extension correction: if `--out-file asset.jpg` receives a PNG payload, `gflow` corrects the output key extension appropriately.
 
 ### 11.2 The deterministic default layout
 
-When `-o` is omitted, default outputs and `--out-dir` flags produce **predictable paths**:
+When `--out-file` is omitted, default outputs and `--out-dir` flags produce **predictable paths**:
 
 If `GFLOW_CLI_STORAGE_URI` is set, generated asset bytes go to the configured
 bucket prefix instead of local disk. Use [Journey 15](#journey-15--sending-generated-assets-to-s3-minio-or-gcs)
@@ -611,14 +621,14 @@ Flow's safety classifier blocked the prompt or generated output. Common triggers
 Re-run the single failing row in isolation while iterating:
 
 ```bash
-gflow video t2v "your rewritten prompt" -o ./debug/test.mp4
+gflow video t2v "your rewritten prompt" --out-file ./debug/test.mp4
 ```
 
 Once it passes, fix the prompt in `prompts.txt` and rerun the loop.
 
 ### 12.2 Exit 4 — `RateLimitError`
 
-Flow returned `429 Too Many Requests`. The `tenacity` retry layer already retried up to 3× with exponential jittered backoff (1 s → 2 s → 4 s, ±25% jitter, capped at 60 s when `Retry-After` is set). If it still failed, you're hitting either:
+Flow returned `429 Too Many Requests`. For reads and polls, the `tenacity` retry layer already retried up to 3× with exponential jittered backoff (1 s → 2 s → 4 s, ±25% jitter, capped at 60 s when `Retry-After` is set). An image submit and a billed extend or upscale are sent once and never retried, because their reCAPTCHA token is single-use (#1260, #1274, #1275). If it still failed, you're hitting either:
 
 - **Sustained rate limit** — the API thinks you're spamming. Wait and resume.
 - **Daily quota** — your plan's allowance for the day is exhausted. Check the credit balance UI.
@@ -1045,6 +1055,51 @@ gflow video t2v "@Zoro alone on the cliff at night, rain" --project "$PROJECT"
 > Media mentions on the video path are not supported yet (Phase 3).
 
 ---
+
+## Configuration recipes
+
+### "I want all output on a different drive"
+
+```bash
+# .env in CWD or $GFLOW_CLI_HOME
+GFLOW_CLI_OUTPUT_DIR=/mnt/big-disk/flow-output
+```
+
+### "I want generated assets in S3 or GCS"
+
+```bash
+GFLOW_CLI_STORAGE_URI=s3://my-bucket/gflow/ \
+AWS_ACCESS_KEY_ID=... \
+AWS_SECRET_ACCESS_KEY=... \
+AWS_DEFAULT_REGION=us-east-1 \
+gflow image t2i "product photo on a white sweep"
+```
+
+See [EXTERNAL_STORAGE.md](EXTERNAL_STORAGE.md) for MinIO and GCS examples.
+
+### "I'm running in CI — I want JSON logs"
+
+```bash
+GFLOW_CLI_LOG_FORMAT=json gflow image batch ./manifest.tsv
+```
+
+### "I want to test against the official Veo SDK"
+
+```bash
+GFLOW_CLI_PROVIDER=official gflow video t2v "test"
+```
+
+(planned v0.5+ — the current scaffold accepts but ignores `GFLOW_CLI_PROVIDER=official`. It will
+need its own Google credential when implemented; `GFLOW_CLI_LLM_API_KEY` is for the prompt tools
+only and is not used for generation.)
+
+### "I want a sandbox profile that doesn't pollute my main one"
+
+```bash
+gflow auth login --profile experiments
+gflow image t2i "test idea" --profile experiments
+# sandbox dir lives at $GFLOW_CLI_HOME/profile_experiments/
+```
 
 ## See also
 

@@ -49,6 +49,10 @@ ALLOWED = {
     "mcp_clients",
     "crashes",
     "tools",
+    "gen_bucket",
+    "active_days",
+    "surface",
+    "media_mix",
 }
 
 
@@ -139,6 +143,17 @@ def test_report_keys_are_exactly_the_allow_list() -> None:
     current_week = telemetry.iso_week()
     report = telemetry.build_report(current_week)
     assert set(report.keys()) == ALLOWED
+
+
+def test_a_browser_run_adds_only_the_closed_engine_and_host_maps() -> None:
+    """#1326: sent only when non-empty, and only the closed enum values."""
+    telemetry.note_engine("patchright")
+    telemetry.note_host("migrated")
+    telemetry.record("cli", "image t2i", [], "0", 3.0)
+    report = telemetry.build_report(telemetry.iso_week())
+    assert set(report.keys()) == ALLOWED | {"engines", "hosts"}
+    assert set(report["engines"]) <= {"playwright", "patchright", "other"}  # type: ignore[arg-type]
+    assert set(report["hosts"]) <= {"labs", "flow", "unknown"}  # type: ignore[arg-type]
 
 
 def test_report_never_contains_seeded_secrets(
@@ -509,7 +524,7 @@ def test_no_keys_contain_pipe() -> None:
 def test_mcp_tools_param_reaches_apply_tool() -> None:
     from gflow_cli.mcp.tools import _adapt_tools
 
-    adapted = _adapt_tools([{"name": "creative-director", "options": {}}])
+    adapted = _adapt_tools([{"name": "creative-director", "options": {}}], category="image")
     assert isinstance(adapted, tuple)
     assert len(adapted) == 1
     assert "creative-director" in adapted[0]

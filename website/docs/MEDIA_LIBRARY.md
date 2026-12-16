@@ -1,10 +1,14 @@
+---
+description: "How Google Flow stores, names and lists project media, and the pitfalls gflow-cli found while driving it, reverse-engineered from live observation."
+---
+
 # Flow's Media Library — component reference
 
 > How Flow stores, names, lists, and surfaces project media — and every pitfall
 > gflow-cli has hit driving it. All claims here are reverse-engineered from
 > live recon (2026-08-15/16, evidence in [#529](https://github.com/ffroliva/gflow-cli/issues/529)
 > / [#543](https://github.com/ffroliva/gflow-cli/issues/543) and the
-> [#529 picker spike](superpowers/spikes/2026-08-15-picker-tile-alt-text.md));
+> [#529 picker spike](https://github.com/ffroliva/gflow-cli/blob/develop/docs/superpowers/spikes/2026-08-15-picker-tile-alt-text.md));
 > Google documents none of it publicly and may change any of it without notice.
 
 ## Why this doc exists
@@ -97,6 +101,16 @@ Freshness is layered, cheapest-first:
    disk). A user rename then costs one extra request, once. Applies to i2i
    UUID refs and i2v frame refs; a resolver failure is swallowed with a
    warning and the pre-#546 fallback chain proceeds unchanged.
+
+   Where Flow serves **flow.google.com**, `projectInitialData` answered "Flow RPCs
+   have been deprecated and disabled" (observed on one profile, 2026-11-12), so gflow
+   reads the page instead: on the first miss with a grid tile it opens the `@` picker
+   with nothing typed, matches the image by its thumbnail token, takes the option's
+   title as the current caption, and retries after a reload within the usual reload
+   budget. This heals the run on every surface (CLI, MCP, `gflow run`); the catalog
+   write still needs the CLI's resolver (`store` mode only). Reach is what the empty
+   picker lists: 15 of 21 assets in the measured project
+   ([spike](https://github.com/ffroliva/gflow-cli/blob/develop/docs/superpowers/spikes/2026-11-12-migrated-listing-captions.md)).
 3. **Bulk reconciliation** — `gflow data sync --names`
    ([#543](https://github.com/ffroliva/gflow-cli/issues/543), shipped) for
    cold catalogs and ghost detection; `gflow doctor`
@@ -179,10 +193,17 @@ surfaces that support character entities (the tab set varies by mode), and a
 - **Reference resolution** (v0.58.0, #529):
   `catalog UUID → display name → picker search → exact-UUID tile → attach`,
   falling back to a verified local upload, else a typed error. See
-  [REFERENCE_STRATEGIES.md](REFERENCE_STRATEGIES.md).
+  [REFERENCE_STRATEGIES.md](https://github.com/ffroliva/gflow-cli/blob/develop/docs/REFERENCE_STRATEGIES.md).
 - **Shipped**: `gflow doctor` ([#542](https://github.com/ffroliva/gflow-cli/issues/542))
   reports nameless/ghost rows; `gflow data sync --names`
   ([#543](https://github.com/ffroliva/gflow-cli/issues/543)) reconciles the
   catalog from the listing endpoint; refresh-on-miss
   ([#546](https://github.com/ffroliva/gflow-cli/issues/546)) heals a stale
   name mid-generation.
+- **Trash and restore**: `gflow media trash` / `gflow media restore` (MCP
+  `gflow_media_trash` / `gflow_media_restore`) move a generated item to Flow's
+  restorable Trash and back, credit-free, and keep the catalog row's status in step. See
+  [USAGE § `gflow media trash` and `gflow media restore`](USAGE.md#gflow-media-trash-and-gflow-media-restore).
+- **Local post-processing**: assembling, captioning and transcribing library videos
+  needs an optional extra; see
+  [USAGE § `gflow video transcribe`](USAGE.md#gflow-video-transcribe-and-gflow-video-captions).

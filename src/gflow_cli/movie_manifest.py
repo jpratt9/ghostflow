@@ -14,12 +14,15 @@ crashed or interrupted run can resume without re-spending credits.
 from __future__ import annotations
 
 import json
+import os
+import time
 import tomllib
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from gflow_cli.api.video import VideoModel, validate_duration_for_model
+from gflow_cli.api.video import VideoModel, is_media_uuid, validate_duration_for_model
 from gflow_cli.composition import (
     FRAMING,
     Character,
@@ -30,6 +33,7 @@ from gflow_cli.composition import (
     StyleSpec,
     resume_hash,
 )
+from gflow_cli.display_names import check_name
 from gflow_cli.errors import ConfigurationError
 
 __all__ = [
@@ -53,6 +57,88 @@ _TomlList = list[object]
 _VALID_VIDEO_ASPECTS: frozenset[str] = frozenset({"9:16", "16:9", "1:1"})
 _VALID_DURATIONS: frozenset[int] = frozenset(range(3, 16))
 _VALID_CHARACTER_MODELS: frozenset[str] = frozenset({"nano2", "nanopro"})
+
+_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "title",
+        "project",
+        "output_dir",
+        "schema_version",
+        "style",
+        "characters",
+        "scenes",
+        "movie",
+        "assemble",
+        "instructions",
+    }
+)
+_MOVIE_SECTION_KEYS: frozenset[str] = frozenset({"continuity"})
+_ASSEMBLE_KEYS: frozenset[str] = frozenset({"output"})
+_STYLE_KEYS: frozenset[str] = frozenset(
+    {
+        "look",
+        "palette",
+        "environment",
+        "camera",
+        "lighting",
+        "mood",
+        "negative",
+        "prefix",
+        "suffix",
+        "variants",
+    }
+)
+_STYLE_VARIANT_KEYS: frozenset[str] = frozenset({"suffix"})
+_GLOBAL_INSTRUCTIONS_KEYS: frozenset[str] = frozenset({"card"})
+_SCENE_INSTRUCTIONS_KEYS: frozenset[str] = frozenset({"disable", "card"})
+_MANIFEST_CARD_KEYS: frozenset[str] = frozenset({"title", "text", "enabled", "ref"})
+_CHARACTER_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "identity",
+        "variants",
+        "model",
+        "face_prompt",
+        "body_prompt",
+        "appearance",
+        "voice",
+    }
+)
+_SCENE_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "action",
+        "title",
+        "setting",
+        "framing",
+        "camera",
+        "lighting",
+        "mood",
+        "negative",
+        "characters",
+        "speaker",
+        "line",
+        "variant",
+        "characters_detail",
+        "aspect",
+        "duration",
+        "model",
+        "style_variant",
+        "style_suffix",
+        "instructions",
+    }
+)
+_CHARACTER_DETAIL_KEYS: frozenset[str] = frozenset({"name", "line"})
+
+
+def _reject_unknown_keys(data: _TomlObj, allowed: frozenset[str], context: str) -> None:
+    """Reject keys outside *allowed* so typos or unsupported fields never get dropped silently."""
+    unknown = set(data) - allowed
+    if unknown:
+        fields = ", ".join(sorted(allowed))
+        raise ConfigurationError(
+            f"{context} has unknown field(s) {sorted(unknown)}; allowed fields are: {fields}."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +168,13 @@ class MovieManifest:
     schema_version: int = 1
     instructions: tuple[ManifestCard, ...] = ()
 
+    def card_refs(self) -> tuple[str, ...]:
+        """Every media id in instruction-card ``ref``, the only field that takes one."""
+        cards = self.instructions + tuple(
+            card for s in self.scenes if s.instructions for card in s.instructions.card
+        )
+        return tuple(ref for card in cards for ref in card.ref if is_media_uuid(ref))
+
     @classmethod
     def from_toml_path(cls, path: Path) -> MovieManifest:
         """Parse and validate *path*; raise :class:`ConfigurationError` on any problem."""
@@ -97,8 +190,19 @@ class MovieManifest:
             raise ConfigurationError(f"Failed to parse {path}: {exc}") from exc
         return cls._from_dict(cast(_TomlObj, _raw))
 
+    def check_new_character_names(self, recorded: Collection[str]) -> None:
+        """Hold each entity character the run has not created yet to the name rule (#1808).
+
+        Only an entity is created in Flow. One the run's state already *recorded* exists, so
+        a manifest written before the rule still resumes to its billed scenes.
+        """
+        for idx, char in enumerate(self.characters.values()):
+            if char.identity == "entity" and char.name not in recorded:
+                check_name(char.name, field=f"characters[{idx}].name")
+
     @classmethod
     def _from_dict(cls, data: dict[str, object]) -> MovieManifest:
+        _reject_unknown_keys(data, _TOP_LEVEL_KEYS, "movie.toml")
         title = _require_nonempty_str(data, "title")
         project = _require_nonempty_str(data, "project")
         output_dir = _optional_str(data, "output_dir")
@@ -153,21 +257,22 @@ def _require_int(data: dict[str, object], key: str, default: int = 0) -> int:
     return value
 
 
-def _parse_manifest_card(c: object, idx: int) -> ManifestCard:
+def _parse_manifest_card(c: object, idx: int, *, prefix: str = "instructions.card") -> ManifestCard:
     if not isinstance(c, dict):
-        raise ConfigurationError(f"instructions.card[{idx}] must be a table/object.")
+        raise ConfigurationError(f"{prefix}[{idx}] must be a table/object.")
     c_dict = cast(_TomlObj, c)
+    _reject_unknown_keys(c_dict, _MANIFEST_CARD_KEYS, f"{prefix}[{idx}]")
     title = c_dict.get("title")
     if not isinstance(title, str) or not title.strip():
-        raise ConfigurationError(f"instructions.card[{idx}].title must be a non-empty string.")
+        raise ConfigurationError(f"{prefix}[{idx}].title must be a non-empty string.")
 
     text = c_dict.get("text", "")
     if not isinstance(text, str):
-        raise ConfigurationError(f"instructions.card[{idx}].text must be a string.")
+        raise ConfigurationError(f"{prefix}[{idx}].text must be a string.")
 
     enabled = c_dict.get("enabled", True)
     if not isinstance(enabled, bool):
-        raise ConfigurationError(f"instructions.card[{idx}].enabled must be a boolean.")
+        raise ConfigurationError(f"{prefix}[{idx}].enabled must be a boolean.")
 
     raw_ref = c_dict.get("ref", ())
     if isinstance(raw_ref, str):
@@ -193,6 +298,7 @@ def _parse_global_instructions(data: dict[str, object]) -> tuple[ManifestCard, .
         raise ConfigurationError("'instructions' must be a table/object.")
 
     inst_dict = cast(_TomlObj, inst_raw)
+    _reject_unknown_keys(inst_dict, _GLOBAL_INSTRUCTIONS_KEYS, "[instructions]")
     cards_raw = inst_dict.get("card", [])
     if not isinstance(cards_raw, list):
         raise ConfigurationError("'instructions.card' must be an array.")
@@ -210,6 +316,7 @@ def _parse_scene_instructions(inst_raw: object, idx: int) -> SceneInstructions |
         raise ConfigurationError(f"scenes[{idx}].instructions must be a table/object.")
 
     inst_dict = cast(_TomlObj, inst_raw)
+    _reject_unknown_keys(inst_dict, _SCENE_INSTRUCTIONS_KEYS, f"scenes[{idx}].instructions")
     disable_raw = inst_dict.get("disable", [])
     if isinstance(disable_raw, str):
         disable = (disable_raw,)
@@ -226,7 +333,7 @@ def _parse_scene_instructions(inst_raw: object, idx: int) -> SceneInstructions |
 
     cards: list[ManifestCard] = []
     for i, c in enumerate(cast(_TomlList, cards_raw)):
-        cards.append(_parse_manifest_card(c, i))
+        cards.append(_parse_manifest_card(c, i, prefix=f"scenes[{idx}].instructions.card"))
 
     return SceneInstructions(
         disable=disable,
@@ -241,11 +348,16 @@ def _parse_characters(data: dict[str, object]) -> dict[str, Character]:
         raise ConfigurationError("'characters' must be a TOML array.")
     chars_list = cast(_TomlList, chars_raw)
     characters: dict[str, Character] = {}
+    first: dict[str, int] = {}
     for i, c in enumerate(chars_list):
         parsed = _parse_character(c, i)
         if parsed.name in characters:
-            raise ConfigurationError(f"Duplicate character name: {parsed.name!r}")
+            # By index: an entity name is not checked yet and may hold control characters (#1808).
+            raise ConfigurationError(
+                f"characters[{i}].name repeats characters[{first[parsed.name]}].name."
+            )
         characters[parsed.name] = parsed
+        first[parsed.name] = i
     return characters
 
 
@@ -277,14 +389,17 @@ def _parse_scenes(
 
 def _parse_continuity(data: dict[str, object]) -> str:
     """Parse continuity setting from data."""
-    continuity = "independent"
     movie_raw = data.get("movie")
-    if isinstance(movie_raw, dict):
-        raw_cont = cast(_TomlObj, movie_raw).get("continuity", "independent")
-        if not isinstance(raw_cont, str):
-            raise ConfigurationError("movie.continuity must be a string.")
-        continuity = raw_cont
-    return continuity
+    if movie_raw is None:
+        return "independent"
+    if not isinstance(movie_raw, dict):
+        raise ConfigurationError("[movie] must be a TOML table.")
+    movie_dict = cast(_TomlObj, movie_raw)
+    _reject_unknown_keys(movie_dict, _MOVIE_SECTION_KEYS, "[movie]")
+    raw_cont = movie_dict.get("continuity", "independent")
+    if not isinstance(raw_cont, str):
+        raise ConfigurationError("movie.continuity must be a string.")
+    return raw_cont
 
 
 def _parse_assemble(data: dict[str, object]) -> AssemblyDef | None:
@@ -295,6 +410,7 @@ def _parse_assemble(data: dict[str, object]) -> AssemblyDef | None:
     if not isinstance(assemble_raw, dict):
         raise ConfigurationError("[assemble] must be a TOML table.")
     assemble_dict = cast(_TomlObj, assemble_raw)
+    _reject_unknown_keys(assemble_dict, _ASSEMBLE_KEYS, "[assemble]")
     output = assemble_dict.get("output")
     if output is not None and not isinstance(output, str):
         raise ConfigurationError("assemble.output must be a string path.")
@@ -307,6 +423,7 @@ def _parse_style(data: object) -> StyleSpec:
     if not isinstance(data, dict):
         raise ConfigurationError("[style] must be a TOML table.")
     d = cast(_TomlObj, data)
+    _reject_unknown_keys(d, _STYLE_KEYS, "[style]")
 
     def s(key: str) -> str | None:
         v = d.get(key)
@@ -353,6 +470,7 @@ def _parse_style_variants(d: _TomlObj) -> dict[str, str]:
         suffix_val = variant_d.get("suffix")
         if not isinstance(suffix_val, str):
             raise ConfigurationError(f"style.variants.{name}.suffix must be a string.")
+        _reject_unknown_keys(variant_d, _STYLE_VARIANT_KEYS, f"[style.variants.{name}]")
         variants[name] = suffix_val.strip()
     return variants
 
@@ -385,14 +503,16 @@ def _parse_character(data: object, idx: int) -> Character:
     if not isinstance(data, dict):
         raise ConfigurationError(f"characters[{idx}] must be a TOML table.")
     d = cast(_TomlObj, data)
+    _reject_unknown_keys(d, _CHARACTER_KEYS, f"characters[{idx}]")
 
     name = d.get("name")
-    if not isinstance(name, str) or not name.strip():
-        raise ConfigurationError(f"characters[{idx}].name must be a non-empty string.")
-
     identity = d.get("identity", "text")
     if identity not in ("text", "entity"):
         raise ConfigurationError(f"characters[{idx}].identity must be 'text' or 'entity'.")
+    # An entity name follows the name rule (blank included) once the run's state is known:
+    # see MovieManifest.check_new_character_names (#1808).
+    if not isinstance(name, str) or (identity != "entity" and not name.strip()):
+        raise ConfigurationError(f"characters[{idx}].name must be a non-empty string.")
 
     variants = _parse_character_variants(d, idx)
 
@@ -482,12 +602,21 @@ def _parse_scene_per_char_dialogue(
     """Parse the optional [[scenes.characters_detail]] per-character dialogue table."""
     dialogue: list[DialogueLine] = []
     per_char = d.get("characters_detail")
-    if not isinstance(per_char, list):
+    if per_char is None:
         return dialogue
-    for e in cast(_TomlList, per_char):
+    if not isinstance(per_char, list):
+        raise ConfigurationError(f"scenes[{idx}].characters_detail must be an array.")
+    for detail_idx, e in enumerate(cast(_TomlList, per_char)):
         if not isinstance(e, dict):
-            continue
+            raise ConfigurationError(
+                f"scenes[{idx}].characters_detail[{detail_idx}] must be a TOML table."
+            )
         ed = cast(_TomlObj, e)
+        _reject_unknown_keys(
+            ed,
+            _CHARACTER_DETAIL_KEYS,
+            f"scenes[{idx}].characters_detail[{detail_idx}]",
+        )
         nm = ed.get("name")
         ln = ed.get("line")
         if nm not in chars:
@@ -510,9 +639,11 @@ def _validate_scene_variant(
         return
     ch = characters.get(chars[0])
     if ch is not None and variant not in ch.variants:
+        # An entity name is not checked yet (#1808), so it is never quoted.
+        who = f"scenes[{idx}]'s character" if ch.identity == "entity" else repr(chars[0])
         raise ConfigurationError(
             f"scenes[{idx}].variant {variant!r} is not a variant of "
-            f"character {chars[0]!r} (defined: {sorted(ch.variants)!r})."
+            f"character {who} (defined: {sorted(ch.variants)!r})."
         )
 
 
@@ -609,6 +740,7 @@ def _parse_scene(
     if not isinstance(data, dict):
         raise ConfigurationError(f"scenes[{idx}] must be a TOML table.")
     d = cast(_TomlObj, data)
+    _reject_unknown_keys(d, _SCENE_KEYS, f"scenes[{idx}]")
 
     sid = d.get("id")
     if not isinstance(sid, str) or not sid.strip():
@@ -705,7 +837,9 @@ class SceneState:
     media_id: str
     flow_operation_id: str | None
     local_path: str | None
-    status: str  # "completed" | "failed"
+    # "completed" | "failed" | "submitted" (accepted by Flow, not yet finished) |
+    # "submitting" (sent, no answer from Flow yet)
+    status: str
     prompt: str | None = None  # composed Veo prompt (for handoff projection)
     consistency_method: str = "text"  # "text" | "entity" | "degraded" (P2)
     style_hash: str | None = None  # SHA-256 of composed prompt for resume detection
@@ -752,6 +886,25 @@ class SceneState:
         )
 
 
+def _write_atomically(path: Path, text: str) -> None:
+    """Replace *path* in one step, so a crash mid-write leaves the old state, never a torn
+    one that would load as empty and re-bill every scene (#1459).
+
+    shortcut: on Windows a reader holding the file open makes the rename fail; after a few
+    short retries the state is written in place, as it was before.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for _ in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    path.write_text(text, encoding="utf-8")
+    tmp.unlink(missing_ok=True)
+
+
 class MovieState:
     """Crash-recoverable run state for a movie project.
 
@@ -774,16 +927,26 @@ class MovieState:
 
     @classmethod
     def load(cls, path: Path, *, title: str, project: str) -> MovieState:
-        """Load existing state or return a fresh empty state on any error."""
+        """Load existing state, or a fresh one when there is no file.
+
+        A file that exists but cannot be read is refused: read as empty, every scene of the
+        run would be generated, and billed, again (#1459).
+        """
         state = cls(title=title, project=project)
         if not path.exists():
             return state
         try:
             raw: object = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return state
+        except (OSError, ValueError) as exc:  # ValueError: bad JSON or bad UTF-8
+            raise ConfigurationError(
+                detail=f"The movie state file {path} cannot be read ({type(exc).__name__}).",
+                remediation_hint=(
+                    "Restore it, or delete it to start the run over: every scene is then "
+                    "generated (and billed) again."
+                ),
+            ) from exc
         if not isinstance(raw, dict):
-            return state
+            raise ConfigurationError(detail=f"The movie state file {path} is not a JSON object.")
         data = cast(_TomlObj, raw)
 
         chars_raw = data.get("characters")
@@ -808,4 +971,4 @@ class MovieState:
             "characters": {n: c.to_dict() for n, c in self.characters.items()},
             "scenes": {t: s.to_dict() for t, s in self.scenes.items()},
         }
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        _write_atomically(path, json.dumps(payload, indent=2))

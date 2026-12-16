@@ -26,9 +26,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from gflow_cli._cli_helpers import safe_path_text
 from gflow_cli.config import get_settings, reset_settings
 from gflow_cli.data.store import DataStore
-from gflow_cli.profile_store import ProfileMeta
+from gflow_cli.errors import ConfigurationError
+from gflow_cli.profile_store import NoProfilesError, ProfileMeta
+from gflow_cli.services.config_store import env_paths
 from gflow_cli.services.doctor import DoctorReport, Finding, run_all
 from tests.fixtures.doctor_env import CHECK_IDS
 
@@ -201,6 +204,25 @@ def test_any_warn_or_fail_flips_overall_status(tmp_path: Path, healthy_doctor_en
         _insert_asset(store.conn, display_name=None)
     report = run_all(db, get_settings())
     assert report.overall_status == "issues"
+
+
+def test_gemini_api_assets_never_count_as_missing_a_display_name(
+    tmp_path: Path, healthy_doctor_env: None
+) -> None:
+    # The API gives no name and `data sync --names` cannot fetch one.
+    db = _new_db(tmp_path)
+    with DataStore.open(db) as store:
+        store.conn.execute(
+            "INSERT INTO profiles(name, first_seen_at) VALUES ('gemini.api', ?)", (_ts(_NOW),)
+        )
+        _insert_asset(store.conn, display_name=None, profile="gemini.api")
+        flow_id = _insert_asset(store.conn, display_name=None)
+    [finding] = [
+        f for f in run_all(db, get_settings()).findings if f.check == "catalog.display_name_missing"
+    ]
+    assert finding.summary == "1 asset(s) have no display name"
+    assert flow_id in str(finding)
+    assert "gemini.api" not in str(finding)
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +458,22 @@ def test_deprecated_env_var_flags(
         assert successor in text
 
 
+def test_doctor_flags_gflow_cli_headless(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _clean_db(tmp_path)
+    monkeypatch.setenv("GFLOW_CLI_HEADLESS", "false")
+    reset_settings()
+    flagged = _flagged(run_all(db, get_settings()), "env.deprecated_vars")
+    assert flagged
+    text = " ".join(f.summary + " " + f.remediation for f in flagged)
+    assert "GFLOW_CLI_HEADLESS" in text
+    assert "GFLOW_CLI_BROWSER_VISIBILITY" in text
+    assert "false now means auto" in text
+
+
 def test_db_path_env_settings_disagreement_flags(
     tmp_path: Path,
     healthy_doctor_env: None,
@@ -459,10 +497,22 @@ def test_browsers_missing_flags_when_no_chromium(
     healthy_doctor_env: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("gflow_cli.browser_manager.installed_chromium_version", lambda: None)
+    monkeypatch.setattr("gflow_cli.browser_manager.installed_chromium_version", lambda *_args: None)
     flagged = _flagged(run_all(_clean_db(tmp_path), get_settings()), "env.browsers_missing")
     assert flagged
     assert flagged[0].severity == "warn"
+
+
+def test_browsers_missing_still_warns_with_a_key_and_a_flow_profile(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GFLOW_CLI_GEMINI_MEDIA_API_KEY", "fake-gemini-key-value")
+    reset_settings()
+    monkeypatch.setattr("gflow_cli.browser_manager.installed_chromium_version", lambda *_args: None)
+    flagged = _flagged(run_all(_clean_db(tmp_path), get_settings()), "env.browsers_missing")
+    assert [f.severity for f in flagged] == ["warn"]
 
 
 def test_auth_files_present_flags_profile_without_cookies(
@@ -604,3 +654,356 @@ def test_browser_proxy_unset_is_a_pass(
     [row] = [f for f in report.findings if f.check == "env.browser_proxy"]
     assert row.severity == "pass"
     assert "GFLOW_CLI_BROWSER_PROXY" in row.summary
+
+
+# ---------------------------------------------------------------------------
+# env.unknown_keys (#1726)
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_keys_flag_each_key_and_file_never_the_value(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    local = Path.cwd() / ".env"
+    home = env_paths()[0]
+    home.parent.mkdir(parents=True, exist_ok=True)
+    local.write_text("GFLOW_CLI_MAX_CREDIT=sk-local-secret\nOTHER=1\n", encoding="utf-8")
+    home.write_text("FLOW_CLI_TYPO=sk-home-secret\n", encoding="utf-8")
+    report = run_all(_clean_db(tmp_path), get_settings())
+    rows = [f for f in report.findings if f.check == "env.unknown_keys"]
+    assert [f.severity for f in rows] == ["warn", "warn"]
+    for row, key, path in zip(
+        rows, ("GFLOW_CLI_MAX_CREDIT", "FLOW_CLI_TYPO"), (local, home), strict=True
+    ):
+        assert key in row.summary
+        assert safe_path_text(path) in row.summary
+    # #1735: `gflow config unset` removes an unknown key from the file that holds it.
+    assert rows[0].remediation.endswith("gflow config unset GFLOW_CLI_MAX_CREDIT --local")
+    assert rows[1].remediation.endswith("gflow config unset FLOW_CLI_TYPO")
+    assert "secret" not in repr(report)
+    assert report.overall_status == "issues"
+
+
+def test_unknown_key_with_shell_syntax_is_quoted_in_the_repair_command(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    # The dotenv reader accepts any non-space key, so a copied command must not run `id`.
+    (Path.cwd() / ".env").write_text("GFLOW_CLI_OLD$(id)=x\n", encoding="utf-8")
+    report = run_all(_clean_db(tmp_path), get_settings())
+    [row] = _flagged(report, "env.unknown_keys")
+    assert row.remediation.endswith("gflow config unset 'GFLOW_CLI_OLD$(id)' --local")
+
+
+def test_unreadable_dotenv_file_is_a_fail_finding(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    settings = get_settings()  # cached before the file turns unreadable
+    (Path.cwd() / ".env").write_bytes(b"\xff\xfe\x00")
+    report = run_all(_clean_db(tmp_path), settings)
+    [row] = _flagged(report, "env.unknown_keys")
+    assert row.severity == "fail"
+    assert "ConfigurationError" in row.summary
+
+
+def test_home_key_in_home_env_is_flagged_as_no_effect_without_echoing_value(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    """#1746: GFLOW_CLI_HOME in <home>/.env has no effect; doctor flags it (names only)."""
+    home = env_paths()[0]
+    home.parent.mkdir(parents=True, exist_ok=True)
+    home.write_text("GFLOW_CLI_HOME=/secret-relocated-home\n", encoding="utf-8")
+
+    report = run_all(_clean_db(tmp_path), get_settings())
+
+    [row] = _flagged(report, "env.unknown_keys")
+    assert row.severity == "warn"
+    assert "GFLOW_CLI_HOME" in row.summary
+    assert safe_path_text(home) in row.summary
+    assert "no effect" in row.summary
+    assert "gflow config unset GFLOW_CLI_HOME" in row.remediation
+    assert "secret-relocated-home" not in repr(report)
+    assert report.overall_status == "issues"
+
+
+def test_home_key_in_local_env_is_not_flagged(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """./.env legitimately sets GFLOW_CLI_HOME; doctor must not flag it."""
+    moved = tmp_path / "moved-home"
+    moved.mkdir()
+    (Path.cwd() / ".env").write_text(f"GFLOW_CLI_HOME={moved}\n", encoding="utf-8")
+    monkeypatch.delenv("GFLOW_CLI_HOME", raising=False)
+    reset_settings()
+
+    report = run_all(_clean_db(tmp_path), get_settings())
+
+    assert not _flagged(report, "env.unknown_keys")
+
+
+# ---------------------------------------------------------------------------
+# Absent vs corrupt/unreadable catalog DB
+# ---------------------------------------------------------------------------
+
+_DB_REQUIRED_CHECK_IDS = frozenset(
+    {
+        "catalog.display_name_missing",
+        "catalog.local_file_missing",
+        "catalog.sha256_null",
+        "db.migration_drift",
+        "operations.stuck_started",
+        "queue.stuck_processing",
+    }
+)
+_ALL_DB_CHECK_IDS = _DB_REQUIRED_CHECK_IDS | {"db.wal_state"}
+
+
+def test_absent_db_reports_info_and_overall_ok(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    missing_dir = tmp_path / "missing"
+    db = missing_dir / "gflow.db"
+    report = run_all(db, get_settings())
+    by_check = {f.check: f for f in report.findings}
+    assert set(by_check) == set(CHECK_IDS)
+    for check_id in _ALL_DB_CHECK_IDS:
+        finding = by_check[check_id]
+        assert finding.severity == "info", (check_id, finding)
+        assert "no catalog database yet" in finding.summary
+        assert finding.remediation == ""
+        assert finding.row_uuids == ()
+    assert report.overall_status == "ok"
+    assert not db.exists()
+    assert not missing_dir.exists()
+    assert not db.with_name(db.name + "-wal").exists()
+    assert not db.with_name(db.name + "-shm").exists()
+
+
+def test_absent_db_still_surfaces_env_and_auth_warnings(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("gflow_cli.profile_store.list_profiles", list)
+    report = run_all(tmp_path / "fresh" / "gflow.db", get_settings())
+    by_check = {f.check: f for f in report.findings}
+    for check_id in _ALL_DB_CHECK_IDS:
+        assert by_check[check_id].severity == "info"
+    assert by_check["auth.files_present"].severity == "warn"
+    assert report.overall_status == "issues"
+
+
+def test_absent_db_still_flags_orphan_wal_sidecar(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    db = tmp_path / "gflow.db"
+    db.with_name(db.name + "-wal").write_bytes(b"\x00" * 128)
+    report = run_all(db, get_settings())
+    by_check = {f.check: f for f in report.findings}
+    for check_id in _DB_REQUIRED_CHECK_IDS:
+        assert by_check[check_id].severity == "info"
+    assert by_check["db.wal_state"].severity == "warn"
+    assert report.overall_status == "issues"
+
+
+def test_corrupt_existing_db_still_fails_db_checks(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    db = tmp_path / "corrupt.db"
+    db.write_bytes(b"not a sqlite database")
+    report = run_all(db, get_settings())
+    by_check = {f.check: f for f in report.findings}
+    for check_id in _DB_REQUIRED_CHECK_IDS:
+        assert by_check[check_id].severity == "fail", (check_id, by_check[check_id])
+        assert "DataStoreError" in by_check[check_id].summary
+    assert report.overall_status == "issues"
+
+
+def test_directory_at_db_path_still_fails_db_checks(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    db = tmp_path / "dir_as_db.db"
+    db.mkdir()
+    report = run_all(db, get_settings())
+    by_check = {f.check: f for f in report.findings}
+    for check_id in _DB_REQUIRED_CHECK_IDS:
+        assert by_check[check_id].severity == "fail", (check_id, by_check[check_id])
+    assert report.overall_status == "issues"
+
+
+def test_dangling_symlink_at_db_path_still_fails_db_checks(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+) -> None:
+    db = tmp_path / "dangling.db"
+    try:
+        db.symlink_to(tmp_path / "missing_target.db")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    report = run_all(db, get_settings())
+    by_check = {f.check: f for f in report.findings}
+    for check_id in _DB_REQUIRED_CHECK_IDS:
+        assert by_check[check_id].severity == "fail", (check_id, by_check[check_id])
+    assert report.overall_status == "issues"
+
+
+def test_browsers_missing_stands_down_when_a_browser_is_configured(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With CHROME_BINARY every launch drives that binary, so "playwright install chromium"
+    is advice for a browser the user does not run."""
+    monkeypatch.setattr("gflow_cli.browser_manager.installed_chromium_version", lambda: None)
+    monkeypatch.setenv("CHROME_BINARY", "/usr/bin/helium-browser")
+    monkeypatch.setattr(
+        "gflow_cli.browser_manager.configured_browser_binary", lambda: "/usr/bin/helium-browser"
+    )
+    assert not _flagged(run_all(_clean_db(tmp_path), get_settings()), "env.browsers_missing")
+
+
+def test_browser_binary_reports_the_configured_path(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "gflow_cli.browser_manager.configured_browser_binary", lambda: "/usr/bin/helium-browser"
+    )
+    report = run_all(_clean_db(tmp_path), get_settings())
+    found = [f for f in report.findings if f.check == "env.browser_binary"]
+    assert found and found[0].severity == "info"
+    assert "/usr/bin/helium-browser" in found[0].summary
+
+
+def test_browser_binary_reports_a_value_that_is_not_a_file(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The resolver raises rather than falling back, so the doctor must report that instead of
+    crashing or claiming the variable is unset."""
+
+    def _raise() -> str | None:
+        msg = "CHROME_BINARY names /nope, which is not a file."
+        raise ConfigurationError(msg)
+
+    monkeypatch.setattr("gflow_cli.browser_manager.configured_browser_binary", _raise)
+    found = _flagged(run_all(_clean_db(tmp_path), get_settings()), "env.browser_binary")
+    assert found and found[0].severity == "warn"
+    assert "CHROME_BINARY" in found[0].summary
+
+
+def test_a_bad_browser_binary_does_not_fail_the_browsers_missing_check(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The resolver raises for a value that is not a file. The runner's guard would turn
+    that into a `fail` on env.browsers_missing ("check could not run"), which is a lie: the
+    check did run, and env.browser_binary is the finding that owns the bad value."""
+    monkeypatch.setattr("gflow_cli.browser_manager.installed_chromium_version", lambda: None)
+
+    def _raise() -> str | None:
+        msg = "CHROME_BINARY names /nope, which is not an executable file."
+        raise ConfigurationError(msg)
+
+    monkeypatch.setattr("gflow_cli.browser_manager.configured_browser_binary", _raise)
+    report = run_all(_clean_db(tmp_path), get_settings())
+    by_check = {f.check: f.severity for f in report.findings}
+    # Nothing of its own to say: installing Chromium cannot repair a bad override, and
+    # env.browser_binary is the finding that owns it.
+    assert by_check["env.browsers_missing"] == "pass"
+    assert by_check["env.browser_binary"] == "warn"
+    assert "fail" not in by_check.values()
+    hints = [f.remediation for f in report.findings if f.check == "env.browsers_missing"]
+    assert all("playwright install chromium" not in h for h in hints)
+
+
+# ---------------------------------------------------------------------------
+# env.gemini_api and the Gemini-only user
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("store", "expected"), [("1", "interaction storage on"), ("0", "interaction storage off")]
+)
+def test_gemini_finding_reports_key_and_storage_never_the_value(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    store: str,
+    expected: str,
+) -> None:
+    monkeypatch.setenv("GFLOW_CLI_GEMINI_MEDIA_API_KEY", "fake-gemini-key-value")
+    monkeypatch.setenv("GFLOW_CLI_GEMINI_STORE", store)
+    reset_settings()
+
+    report = run_all(_clean_db(tmp_path), get_settings())
+
+    (finding,) = [f for f in report.findings if f.check == "env.gemini_api"]
+    assert finding.severity == "info"
+    assert "key set" in finding.summary
+    assert expected in finding.summary
+    assert "fake-gemini-key-value" not in str(report)
+    assert report.overall_status == "ok"
+
+
+def test_gemini_finding_with_no_key_passes(
+    tmp_path: Path, healthy_doctor_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GFLOW_CLI_GEMINI_MEDIA_API_KEY", "")
+    reset_settings()
+
+    report = run_all(_clean_db(tmp_path), get_settings())
+
+    (finding,) = [f for f in report.findings if f.check == "env.gemini_api"]
+    assert finding.severity == "pass"
+    assert "no key" in finding.summary
+    assert report.overall_status == "ok"
+
+
+@pytest.mark.parametrize(
+    ("key", "severity", "status"),
+    [("fake-gemini-key-value", "info", "ok"), ("", "warn", "issues")],
+)
+def test_no_flow_profile_warns_only_without_a_gemini_key(
+    tmp_path: Path,
+    healthy_doctor_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    severity: str,
+    status: str,
+) -> None:
+    monkeypatch.setenv("GFLOW_CLI_GEMINI_MEDIA_API_KEY", key)
+    reset_settings()
+    monkeypatch.setattr("gflow_cli.profile_store.list_profiles", list)
+
+    def no_profile(_flag: str | None) -> str:
+        raise NoProfilesError
+
+    monkeypatch.setattr("gflow_cli.profile_store.resolve_profile", no_profile)
+    monkeypatch.setattr("gflow_cli.browser_manager.installed_chromium_version", lambda *_args: None)
+
+    report = run_all(_clean_db(tmp_path), get_settings())
+
+    (finding,) = [f for f in report.findings if f.check == "auth.files_present"]
+    assert finding.severity == severity
+    # A Gemini image run starts no browser, so Chromium follows the profile check.
+    (browsers,) = [f for f in report.findings if f.check == "env.browsers_missing"]
+    assert browsers.severity == severity
+    assert ("only Flow" in browsers.summary) == bool(key)
+    # The exit code follows overall_status: "ok" is 0, "issues" is 33.
+    assert report.overall_status == status
+    if key:
+        bad = [f for f in report.findings if f.severity in ("warn", "fail")]
+        assert not any("gflow auth login" in f.remediation for f in bad)

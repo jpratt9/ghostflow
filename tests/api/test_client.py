@@ -6,6 +6,7 @@ End-to-end live tests against the real Flow API live in
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -21,6 +22,7 @@ from gflow_cli.api.client import (
 )
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.image import AgentInstruction, Aspect, GenerateImageRequest, Model
+from gflow_cli.api.submit_policy import BrowserVisibility
 from gflow_cli.api.transports.base import SupportsTransportSetup, TransportSetup
 from gflow_cli.api.transports.ui_automation import UiAutomationTransport
 from gflow_cli.config import Settings
@@ -30,7 +32,7 @@ from gflow_cli.profile_lease import ProfileLease
 
 class TestConstruction:
     def test_holds_profile_dir_and_headless_flag(self, tmp_path: Path) -> None:
-        c = FlowApiClient(profile_dir=tmp_path / "prof", headless=False)
+        c = FlowApiClient(profile_dir=tmp_path / "prof", visibility=BrowserVisibility.HEADED)
         assert c.profile_dir == tmp_path / "prof"
         assert c.headless is False
 
@@ -314,6 +316,26 @@ async def test_client_with_string_transport_owns_lifecycle(
     assert fake.teardown_called == 1
 
 
+@pytest.mark.parametrize(
+    "dirname",
+    ["profile_gemini.api", "profile_Gemini.API. ", "profile_gemini.api/sub"],
+)
+@pytest.mark.asyncio
+async def test_client_refuses_the_reserved_gemini_profile_dir(
+    dirname: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No caller may open (and so create) the profile Gemini API history is kept under."""
+    monkeypatch.setenv("GFLOW_CLI_HOME", str(tmp_path))
+    _patch_playwright(monkeypatch)
+    monkeypatch.setattr(FlowApiClient, "_preread_flow_session_cookies", AsyncMock())
+
+    with pytest.raises(ConfigurationError):
+        async with FlowApiClient(profile_dir=tmp_path / dirname, transport=_FakeTransport()):
+            pass
+
+    assert not list(tmp_path.glob("profile_*"))
+
+
 # ---------------------------------------------------------------------------
 # Profile-lease ownership tests (Task D3)
 # ---------------------------------------------------------------------------
@@ -519,7 +541,8 @@ async def test_client_delegates_image_gen_to_transport(
                 aspect=Aspect.PORTRAIT,
             ),
         )
-    assert result is sentinel
+    # The client stamps the launch visibility; everything else is the transport's image.
+    assert result == dataclasses.replace(sentinel, visibility="headed")
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +685,48 @@ async def test_generate_video_delegates_to_transport(
         )
 
     assert result.status.media_id == "media-1"
+
+
+@pytest.mark.asyncio
+async def test_ui_automation_result_reports_launch_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A result that skips the retry loop still says the visibility it launched at."""
+    monkeypatch.delenv("GFLOW_CLI_TRANSPORT", raising=False)
+    _patch_playwright(monkeypatch)
+    image = GeneratedImage(
+        media_name="m",
+        workflow_id="w",
+        seed=1,
+        prompt="x",
+        model_name_type="NARWHAL",
+        aspect_ratio="IMAGE_ASPECT_RATIO_PORTRAIT",
+        fife_url="https://flow-content.google/image/m",
+        dimensions=(1, 1),
+    )
+
+    class _UiTransport(_VideoCapableFakeTransport):
+        async def generate_images(  # type: ignore[override]
+            self, *, project_id: str | None, request: object
+        ) -> list[object]:
+            return [image]
+
+    from gflow_cli.api.video import GenerateVideoRequest, Mode
+
+    settings = Settings(browser_visibility="auto")
+    async with FlowApiClient(
+        profile_dir=tmp_path, transport=_UiTransport(), settings=settings
+    ) as c:
+        c._mint_recaptcha_token = AsyncMock(return_value="tok")  # type: ignore[method-assign]
+        img = await c.generate_image(
+            project_id="p", req=GenerateImageRequest(prompt="x", aspect=Aspect.PORTRAIT)
+        )
+        vid = await c.generate_video(
+            req=GenerateVideoRequest(prompt="x", mode=Mode.T2V), project_id="p", out_dir=tmp_path
+        )
+
+    for result in (img, vid):
+        assert (result.route, result.visibility, result.retried) == ("ui", "headed", False)
 
 
 @pytest.mark.asyncio
@@ -808,6 +873,43 @@ async def test_get_agent_info_absent_brief_is_empty(tmp_path: Path) -> None:
 
     assert brief.enabled is False
     assert brief.cards == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flow_host", ["auto", "labs.google"])
+async def test_agent_info_methods_refuse_migrated_host_before_io(
+    tmp_path: Path, flow_host: str
+) -> None:
+    """#1812: served flow.google.com exits 36 (charged='no', next_action='none') before I/O."""
+    from types import SimpleNamespace
+
+    from gflow_cli.config import Settings
+    from gflow_cli.errors import FlowHostMigratedError
+
+    c = FlowApiClient(
+        profile_dir=tmp_path / "prof", settings=Settings(home=tmp_path, flow_host=flow_host)
+    )
+    c._page = SimpleNamespace(url="https://flow.google.com/project/proj-1")  # type: ignore[assignment]
+    c._get_json = AsyncMock()  # type: ignore[method-assign]
+    c._patch_json = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(FlowHostMigratedError) as exc_get:
+        await c.get_agent_info("proj-1")
+    assert exc_get.value.charged == "no"
+    assert exc_get.value.resolved_next_action() == "none"
+    c._get_json.assert_not_awaited()  # type: ignore[attr-defined]
+
+    with pytest.raises(FlowHostMigratedError) as exc_patch:
+        await c.patch_agent_info("proj-1", enabled=True)
+    assert exc_patch.value.charged == "no"
+    assert exc_patch.value.resolved_next_action() == "none"
+    c._patch_json.assert_not_awaited()  # type: ignore[attr-defined]
+    # Measured: the agentInfo write needs a labs.google session token, which an account
+    # served flow.google.com does not have (exit 3 on develop, 2026-12-07).
+    detail = exc_patch.value.detail
+    assert "cannot drive instruction cards on an account served flow.google.com yet" in detail
+    assert "labs.google session" in detail
+    assert "only through" not in detail
 
 
 # ---------------------------------------------------------------------------

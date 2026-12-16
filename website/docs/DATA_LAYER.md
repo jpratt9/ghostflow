@@ -1,3 +1,7 @@
+---
+description: "The gflow-cli local SQLite catalog: what it records for every image, batch and video, how to query it, and how to sync it with your Google Flow projects."
+---
+
 # Data Layer
 
 `gflow-cli` keeps a local SQLite catalog of every new image, batch, and video operation. This document explains what it stores, why, and how to use it.
@@ -36,9 +40,9 @@ The schema is adapter-shaped so a future Postgres backend can slot in without ch
 | `assets` | One row per Flow media ID (image OR video) — model, aspect, dimensions, seed, generation ID, status | Upload response, image generation response, video start, video completion |
 | `operations` | One row per CLI command invocation — mode (`upload_image`/`t2i`/`i2i`/`t2v`/`i2v`/`r2v`), prompt, model, aspect, started/completed timestamps, error type/detail, Flow operation/batch IDs, plus [`metadata_json` provenance](#operation-metadata_json-provenance) | Each command run |
 | `operation_assets` | Many-to-many between operations and assets, with role (`input`/`output`/`seed_start`/`seed_end`/`reference`) and ordered position | When the operation links its inputs/outputs |
-| `local_files` | One row per downloaded asset location — local path or cloud URI, sha256/byte count when local, media type | After each download/upload completes |
+| `local_files` | One row per downloaded asset location — local path or cloud URI, sha256/byte count when local, media type, `superseded_at` once a later copy replaced it | After each download/upload completes |
 
-Schema lives in [`src/gflow_cli/data/migrations/0001_initial.sql`](../src/gflow_cli/data/migrations/0001_initial.sql).
+Schema lives in [`src/gflow_cli/data/migrations/0001_initial.sql`](https://github.com/ffroliva/gflow-cli/blob/develop/src/gflow_cli/data/migrations/0001_initial.sql).
 
 ### Operation `metadata_json` provenance
 
@@ -50,7 +54,7 @@ neither a tool nor an entity leaves the column `NULL`:
 |---|---|---|
 | `tool` | `{name, version, model, params, config_hash}` (redacted mode: `{name, version, params_hash, config_hash}`) | `--tool` rewrote the prompt |
 | `entity_ids` | `["entity-abc", …]` — Flow CHARACTER entity ids, in attach order | `--reference-entity` was used |
-| `entity_names` | `["Ana", …]` — display names paired with `--reference-entity-name` | `--reference-entity-name` was used |
+| `entity_names` | `["Ana", …]` — character display names from prompt mentions or `--reference-entity-name` | For generation operations when names are supplied and prompt history is set to `store` |
 | `entity_id` / `name` | scalar id + display name of the entity being created | `character create` only |
 
 Entity keys cover `image t2i`, `image i2i`, and movie R2V — the surfaces that
@@ -62,12 +66,11 @@ entity keys were absent on every generation operation, so character provenance
 could not be reconstructed for those runs — the gap is forward-only, not
 backfillable (issue [#402](https://github.com/ffroliva/gflow-cli/issues/402)).
 
-Unlike `assets.metadata_json`, this column is **not** passed through
-`redact_metadata`. Entity ids and names are Flow-side handles the user picked
-rather than prompt text, so they stay readable in `redacted` prompt mode — the
-same treatment `character create` already gave them. Keep that in mind before
-adding a key here: anything prompt-derived must be hashed by its own builder
-(as `tool` does) rather than relying on column-level redaction.
+Generation operations keep `entity_ids` and omit `entity_names` in `redacted`
+prompt mode. Character creation still records the created entity's id and name.
+Each builder is responsible for redacting its own prompt-derived fields
+(for example, `tool` hashes its parameters), since this column bypasses
+`redact_metadata`.
 
 ### Asset `metadata_json.sync.*` provenance (#543)
 
@@ -86,6 +89,9 @@ its own audit trail:
 All four are written via single-statement atomic `json_set` updates that
 preserve unrelated metadata keys. See
 [USAGE § `gflow data sync`](USAGE.md#gflow-data-sync).
+
+If `gflow data sync --names` reports `SyncPartialError` (exit 34), it has already
+saved the successful projects. Rerun the command to sync the remaining names.
 
 Two caveats: an in-flight generation's recorder completion can overwrite
 `metadata_json` written concurrently by a sync sweep — self-healing, since the
@@ -117,6 +123,15 @@ Hydrated `LocalFileRecord` objects expose `path=None` for cloud-only rows and
 use `cloud_uri` as the authoritative location. See
 [EXTERNAL_STORAGE.md](EXTERNAL_STORAGE.md) for setup and verification.
 
+### Superseded copies
+
+`local_files.superseded_at` (migration 0011) is set on a copy that a later file
+replaced, for example the earlier copies of a clip that `video extend` extended in
+place on `flow.google.com` (#1299). The row and its `sha256` stay, so
+`gflow doctor` checks remain clean, but asset lookups, `verified_local_path` and the
+`gflow data` readers skip it and return only the current copy. A NULL value means the
+copy is current.
+
 ---
 
 ## Architecture
@@ -130,7 +145,8 @@ use `cloud_uri` as the authoritative location. See
                       │
                       ▼
 ┌─────────────────────────────────────────────────────────┐
-│ OperationRecorder (gflow_cli/data/recorder.py)          │
+│ OperationRecorder (gflow_cli/data/recorder.py,          │
+│   parts in _recorder_core.py + _recording_*.py)         │
 │ Public methods:                                         │
 │   record_upload_image(...)                              │
 │   record_generated_images(...)                          │
@@ -141,7 +157,8 @@ use `cloud_uri` as the authoritative location. See
                       │
                       ▼
 ┌─────────────────────────────────────────────────────────┐
-│ DataRepository (gflow_cli/data/repository.py)           │
+│ DataRepository (gflow_cli/data/repository.py,           │
+│   table groups in _repo_*.py)                           │
 │ Row-level upserts + read queries                        │
 │ Wraps sqlite3.IntegrityError → DataIntegrityError       │
 │ All writes use ON CONFLICT(...) upserts                 │
@@ -214,7 +231,8 @@ async worker (which mirrors its `generation_queue.error_json` failure into
   `MediaDownloadError` and marks it the same way (#941; it was exit 7 and stayed `pending`).
 - A poll that COMPLETES with a Flow-reported failure (`succeeded=false`) is
   recorded as `failed` with `error_type=generation-failed` and the
-  `failure_reasons` as detail — not as a success.
+  `failure_reasons` enum codes as detail (the free-text `error_message`
+  fallback is hashed in `redacted` mode) — not as a success.
 - The write itself is best-effort: `record_failed_operation_safe` wraps it in
   a broad warn-only guard (`failure_record_skipped` structlog event) so a
   data-layer fault can never mask the generation error or change the exit code.
@@ -263,7 +281,7 @@ The hash is always stored so you can correlate without the plaintext.
 
 ### Metadata redaction
 
-[`redact_metadata`](../src/gflow_cli/data/redaction.py) is applied to every dict that lands in `assets.metadata_json`. It strips:
+[`redact_metadata`](https://github.com/ffroliva/gflow-cli/blob/develop/src/gflow_cli/data/redaction.py) is applied to every dict that lands in `assets.metadata_json`. It strips:
 
 | Key (case-insensitive) | Replacement |
 |---|---|
@@ -276,11 +294,26 @@ This means the recorder OWNS redaction — call sites cannot leak signed URLs in
 
 ### `error_detail` redaction (#341)
 
-Failure rows persist the exception's Problem-Details `detail` string through
-[`redact_error_detail`](../src/gflow_cli/data/redaction.py): free-text
+With `GFLOW_CLI_HISTORY_PROMPTS=redacted`, a new failure row in operation history
+stores a nonempty free-text error detail as `sha256:<digest>` of the entire
+detail. Identical details have the same digest. This covers prompt-derived names
+and candidate listings from the catalog, as well as the free-text
+`error_message` fallback; Flow enum `failure_reasons` (`PUBLIC_ERROR_*`) and
+the error type remain readable for filtering (`gflow data list errors`). Live CLI
+and MCP error replies remain readable so callers can still act on remediation
+advice; in the local database, `generation_queue.error_json` also stores
+secret-scrubbed `GFlowError` details (which may quote lookup names or catalog
+listings) while non-`GFlowError` queue failures store a SHA-256 hash, so avoid
+sharing the raw SQLite file if failed queue payloads must stay confidential.
+
+In the default `store` mode, failure rows persist a scrubbed, readable copy of the
+exception's Problem Details `detail` through
+[`redact_error_detail`](https://github.com/ffroliva/gflow-cli/blob/develop/src/gflow_cli/data/redaction.py). Free-text
 `Bearer …` / `SAPISIDHASH …` tokens and auth-cookie pairs become
-`<redacted:secret>`, URLs carrying signed-query markers become
-`<redacted:url>`, and the result is truncated to 500 chars post-redaction as
+`<redacted:secret>`, flow.google.com's bare `at` XSRF value and `0cAF…` reCAPTCHA
+tokens become `<redacted:token>`, URLs carrying signed-query markers and
+`lh*.googleusercontent.com/asb/…` capability links become `<redacted:url>`, account
+addresses become `<redacted:email>`, and the result is truncated to 500 chars post-redaction as
 defense-in-depth. The experimental REST transports also redact response bodies
 BEFORE truncating them into exception messages, so a clipped secret can't
 reach the DB. Non-`GFlowError` details are stored only as SHA-256 hashes.
@@ -335,11 +368,13 @@ The `images` and `videos` subcommands support an additional flag:
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--all-copies` | off | Show one row per local file instead of one row per asset. |
+| `--all-copies` | off | Show one row per local file instead of one row per asset; superseded copies are excluded. |
 
 By default, `images` and `videos` aggregate rows by Flow media ID. If an asset
 has multiple local copies (e.g. re-downloaded to different paths), they appear
-as a single row with a `COPIES` count and the path of the latest copy.
+as a single row with a `COPIES` count and the path of the latest copy. Superseded copies
+(see [Superseded copies](#superseded-copies)) are not listed or counted, with or without
+`--all-copies`.
 
 `videos` also shows the asset `STATUS` (`status` in `--json`): `pending` until Flow
 reports the clip done, then `MEDIA_GENERATION_STATUS_SUCCESSFUL` — including when only
@@ -374,10 +409,10 @@ pruning**.
 
 ```bash
 # Archive every failure as JSONL (unbounded; newest-first) before deleting
-gflow data errors export -o failures.jsonl
+gflow data errors export --out-file failures.jsonl
 
 # Archive only the slice you are about to prune
-gflow data errors export --older-than 90d -o old-failures.jsonl
+gflow data errors export --older-than 90d --out-file old-failures.jsonl
 
 # Preview what a retention prune would delete (no changes)
 gflow data errors prune --older-than 90d --dry-run
@@ -391,7 +426,9 @@ gflow data errors prune --older-than 90d
   deletion is always a deliberate age choice; on `export` it is optional
   (default: all failures).
 - `--profile NAME` scopes either command to one profile.
-- `export` writes JSONL to `-o/--output FILE`, or to stdout when omitted —
+- `prune` keeps a failed Gemini API operation that saved an image (also in `--dry-run`), so the
+  image keeps its prompt.
+- `export` writes JSONL to `--out-file FILE`, or to stdout when omitted —
   reusing the same serialization as `data list errors --json`.
 - Deletion errors map to **exit 16** (`DataStoreError`), consistent with the
   rest of `gflow data`.
@@ -474,7 +511,7 @@ Cloud-only assets have `LocalFileRecord.path is None` and carry their object
 location in `LocalFileRecord.cloud_uri`; path-based seed-image resolution is
 local-only.
 
-The public read API is documented in [`src/gflow_cli/data/repository.py`](../src/gflow_cli/data/repository.py); all read methods return typed `SeedImage` / `AssetLookup` dataclasses, not raw SQLite rows.
+The public read API is `DataRepository` ([`src/gflow_cli/data/repository.py`](https://github.com/ffroliva/gflow-cli/blob/develop/src/gflow_cli/data/repository.py)), whose methods live in the table-group modules `data/_repo_*.py`; all read methods return typed `SeedImage` / `AssetLookup` dataclasses, not raw SQLite rows.
 
 ---
 
@@ -482,11 +519,11 @@ The public read API is documented in [`src/gflow_cli/data/repository.py`](../src
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `GFLOW_CLI_DB_PATH` | `<GFLOW_CLI_HOME>/gflow.db` | Override the SQLite file location. Useful for tests, per-account isolation, or shared filesystems. |
-| `GFLOW_CLI_HISTORY_PROMPTS` | `store` | `store` keeps prompt text, `redacted` keeps only the SHA-256 hash. |
+| `GFLOW_CLI_DB_PATH` | `<GFLOW_CLI_HOME>/gflow.db` | Override the SQLite file location. Useful for tests or per-account isolation. Use a local disk: SQLite's WAL mode does not work over a network filesystem. |
+| `GFLOW_CLI_HISTORY_PROMPTS` | `store` | `store` keeps prompt text and scrubbed diagnostics; `redacted` hashes prompts and persisted free-text failure `error_detail` (preserving `PUBLIC_ERROR_*` enum codes) with SHA-256. |
 | `GFLOW_CLI_STORAGE_URI` | unset | Optional S3/GCS output prefix; cloud-backed rows store `storage_provider` and `cloud_uri`. |
 
-The DB file is created on first run. Parent directory is auto-created.
+The DB file is created on first run. A missing parent directory is created too. The file is owner-only; see [SECURITY.md](SECURITY.md#database-file-permissions).
 
 See [`CONFIGURATION.md`](CONFIGURATION.md) for the full env-var precedence chain.
 
@@ -494,14 +531,14 @@ See [`CONFIGURATION.md`](CONFIGURATION.md) for the full env-var precedence chain
 
 ## Migrations
 
-All schema changes are SQL files under [`src/gflow_cli/data/migrations/`](../src/gflow_cli/data/migrations/), named `NNNN_description.sql` with a 4+ digit zero-padded prefix.
+All schema changes are SQL files under [`src/gflow_cli/data/migrations/`](https://github.com/ffroliva/gflow-cli/tree/develop/src/gflow_cli/data/migrations), named `NNNN_description.sql` with a 4+ digit zero-padded prefix.
 
 **How they're applied:**
 
 1. On `DataStore.open()`, the runner scans the migrations package via `importlib.resources` (so it works in installed wheels, not just editable installs).
 2. Each file is SHA-256-checksummed (with normalized line endings — CRLF → LF, trailing whitespace trimmed) so contributor newline differences don't trigger drift.
 3. The `schema_migrations` table records `version`, `filename`, `checksum`, `applied_at`.
-4. Pending migrations are applied in a single `BEGIN IMMEDIATE` transaction each.
+4. Pending migrations are applied in a single `BEGIN IMMEDIATE` transaction each. The applied versions are read again inside that transaction, so a process that waited for the write lock skips a migration another process has just applied.
 5. The highest applied version is mirrored into `PRAGMA user_version` as a convenience — `schema_migrations` remains the source of truth.
 
 **Safety guarantees:**
@@ -541,7 +578,7 @@ All three errors map to **exit code 16**:
 
 All three are subclasses of `GFlowError` and re-exported through `gflow_cli.exceptions`. They follow the project's RFC 9457 Problem Details pattern.
 
-See [`errors.py::EXIT_CODE_MAP`](../src/gflow_cli/errors.py) for the complete exit-code mapping.
+See [`errors.py::EXIT_CODE_MAP`](https://github.com/ffroliva/gflow-cli/blob/develop/src/gflow_cli/errors.py) for the complete exit-code mapping.
 
 Distinct from the above (which are errors OF the data layer), the
 `operations.error_type` column stores the taxonomy of RECORDED generation
@@ -557,7 +594,7 @@ the transfer failed — recover it with `gflow data download`). Query them with 
 
 ### Adding a new operation kind
 
-1. Add the enum value to `OperationKind` in [`data/models.py`](../src/gflow_cli/data/models.py).
+1. Add the enum value to `OperationKind` in [`data/models.py`](https://github.com/ffroliva/gflow-cli/blob/develop/src/gflow_cli/data/models.py).
 2. Add a `record_<kind>(...)` method to `OperationRecorder` following the existing patterns (upsert profile → project → asset → insert operation → link → asset location rows).
 3. Wire it into the CLI call site, mirroring the `_run_t2i` / `record_completed_video` patterns: open recorder BEFORE Flow, close in `finally`, wrap the `record_*` call in `try/except DataStoreError` calling `_warn_persistence_failed_after_success(...)`.
 
@@ -610,7 +647,7 @@ Live tests (`@pytest.mark.live`) and E2E tests (`@pytest.mark.e2e`) are opt-in a
 - **Postgres / Supabase adapter** — for users running gflow on shared workers or wanting cross-machine sync. The repository surface is already designed for this swap.
 - **`gflow data export`** (full catalog → JSON / Parquet) — the failed-operation slice shipped as `gflow data errors export` (JSONL, #345); a full-catalog / Parquet dump for downstream analytics is still open.
 
-These are tracked in [`PLAN.md`](../PLAN.md) under the data-layer phase backlog.
+These are tracked in [`PLAN.md`](https://github.com/ffroliva/gflow-cli/blob/develop/PLAN.md) under the data-layer phase backlog.
 
 ---
 

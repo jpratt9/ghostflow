@@ -8,7 +8,9 @@ import json
 import random
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,11 +20,24 @@ from rich.markup import escape
 from rich.table import Table
 
 from gflow_cli._cli_helpers import (
+    client_visibility,
+    ensure_project,
+    image_route,
     safe_path_text,
 )
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import BatchSubmissionResult, ProjectInfo
-from gflow_cli.api.image import Aspect, GenerateImageRequest, ImageRef, Model
+from gflow_cli.api.generation_route import Route
+from gflow_cli.api.image import (
+    Aspect,
+    GenerateImageRequest,
+    ImageRef,
+    Model,
+    aspect_choices,
+    describe_result_warning,
+    saved_images_warnings,
+)
+from gflow_cli.api.model_catalog import warn_if_retiring
 from gflow_cli.api.transports.ui_automation import UiAutomationTransport
 from gflow_cli.config import get_settings, parse_jitter_range
 from gflow_cli.data.models import OperationKind
@@ -33,7 +48,6 @@ from gflow_cli.data.recorder import (
     record_undownloaded_images_safe,
 )
 from gflow_cli.errors import (
-    EXIT_CODE_MAP,
     BatchIntegrityError,
     BatchPartialError,
     ConfigurationError,
@@ -41,14 +55,20 @@ from gflow_cli.errors import (
     DataStoreError,
     GFlowError,
     MediaAttributionError,
+    ModelQuotaReachedError,
     RpcResponseUnavailableError,
+    active_exit_code,
+    exit_code_for,
+    legacy_exit_code_for,
 )
+from gflow_cli.services.model_catalog import resolve_local_catalog
 from gflow_cli.storage import cloud_info_from_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
     from gflow_cli.api.dto import GeneratedImage
+    from gflow_cli.api.submit_policy import BrowserVisibility
     from gflow_cli.tools.invocation import AppliedTool
 
 console = Console()
@@ -75,7 +95,7 @@ def _prompt_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-ALLOWED_ASPECT_RATIOS: tuple[str, ...] = ("9:16", "16:9", "1:1", "4:3", "3:4")
+ALLOWED_ASPECT_RATIOS: tuple[str, ...] = tuple(aspect_choices())
 ALLOWED_MODELS: tuple[str, ...] = (
     "nano2",
     "nano21",
@@ -83,6 +103,8 @@ ALLOWED_MODELS: tuple[str, ...] = (
     "nano-2.1",
     "nano-pro",
     "nano2-lite",
+    "nano3",
+    "nano-3",
     "image4",
     "imagen4",
 )
@@ -248,13 +270,12 @@ class BatchOutcome:
     # failed still has its image in the project, and a `batch:N` child references it
     # (#913, SCENARIO #35).
     images: list[GeneratedImage] = field(default_factory=lambda: [])
+    # #1534: the saved-file checks (aspect, echoed reference, tiny file); shown on the row.
+    warnings: list[dict[str, Any]] = field(default_factory=lambda: [])
 
 
 def resolve_exit_code(exc: GFlowError) -> int:
-    for cls, code in EXIT_CODE_MAP.items():
-        if isinstance(exc, cls):
-            return code
-    return 1
+    return exit_code_for(exc)
 
 
 def safe_terminal_text(value: str) -> str:
@@ -527,6 +548,25 @@ def prompt_items_from_texts(
     return tuple(items)
 
 
+def planned_row_route(item: BatchPromptItem, transport: str | None) -> Route:
+    """The route a row takes, decided before launch.
+
+    A row referencing an image or a character routes to the UI: whether its reference can
+    be sent direct is known only once the referenced image exists in the project.
+    """
+    if item.ref is not None or item.reference_entity is not None:
+        return Route.UI
+    return image_route(_to_request(item), transport=transport)
+
+
+def _row_error(exc: GFlowError) -> str:
+    """A failed row keeps one string, so a quota reset estimate goes in it (#2000)."""
+    error = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, ModelQuotaReachedError) and exc.resets_at:
+        error += f" (estimated reset: {exc.resets_at})"
+    return error
+
+
 async def run_one_image_prompt(
     *,
     client: Any,
@@ -541,8 +581,11 @@ async def run_one_image_prompt(
     project_title: str | None = None,
     reference: ImageRef | None = None,
     project_created: bool = True,
+    reference_file: Path | None = None,
 ) -> BatchOutcome:
     """Generate images for one prompt and download them.
+
+    ``reference_file`` is the local copy of ``reference``, for the echo check (#1534).
 
     When ``project_id`` is ``None``, the client creates a new Flow project for
     this prompt (isolation mode). Pass an explicit ID to reuse a shared project.
@@ -602,8 +645,8 @@ async def run_one_image_prompt(
             index=idx,
             prompt=item,
             status="fail",
-            error=f"{type(exc).__name__}: {exc}",
-            exit_code=resolve_exit_code(exc),
+            error=_row_error(exc),
+            exit_code=legacy_exit_code_for(exc),
         )
 
     saved: list[Path] = []
@@ -646,7 +689,7 @@ async def run_one_image_prompt(
             saved_paths=saved,
             images=list(images),
             error=f"download failed: {type(exc).__name__}: {exc}",
-            exit_code=resolve_exit_code(exc) if isinstance(exc, GFlowError) else 1,
+            exit_code=legacy_exit_code_for(exc) if isinstance(exc, GFlowError) else 1,
         )
     if recorder is not None and profile_name is not None and profile_dir is not None and project_id:
         try:
@@ -672,9 +715,18 @@ async def run_one_image_prompt(
                 saved_paths=saved,
                 images=list(images),
                 error=f"{type(exc).__name__}: {exc}",
-                exit_code=resolve_exit_code(exc),
+                exit_code=legacy_exit_code_for(exc),
             )
-    return BatchOutcome(index=idx, prompt=item, status="ok", saved_paths=saved, images=list(images))
+    return BatchOutcome(
+        index=idx,
+        prompt=item,
+        status="ok",
+        saved_paths=saved,
+        images=list(images),
+        warnings=saved_images_warnings(
+            req, images, saved, [reference_file] if reference_file else []
+        ),
+    )
 
 
 def _record_row_success(
@@ -716,10 +768,21 @@ def _record_row_success(
         )
 
 
+def saved_title(warnings: list[dict[str, str]], project_id: str, requested: str) -> str:
+    """The title Flow saved when it kept another one, else the requested one (#1804)."""
+    return next(
+        (
+            w["saved_title"]
+            for w in warnings
+            if w.get("type") == "project_title_unconfirmed" and w.get("project_id") == project_id
+        ),
+        requested,
+    )
+
+
 async def run_image_batch(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     prompts: tuple[BatchPromptItem, ...],
     output_dir: Path,
@@ -734,6 +797,7 @@ async def run_image_batch(
     _command: str,
     project_id: str | None = None,
     resumed: dict[int, BatchOutcome] | None = None,
+    warning_sink: list[dict[str, str]] | None = None,
 ) -> list[BatchOutcome]:
     """Run prompts sequentially through one FlowApiClient session.
 
@@ -746,6 +810,8 @@ async def run_image_batch(
 
     ``resumed`` maps a row index to the outcome a previous run already produced in this
     project (#934): that row is not submitted, and a ``batch:N`` child references it.
+
+    ``warning_sink`` collects the result warnings of creating the project (#1804).
     """
     results: dict[int, BatchOutcome] = {}
     # One upload per distinct local file per run (one run, one project).
@@ -753,6 +819,7 @@ async def run_image_batch(
     # Uploads whose outcome is unknown (#1009): they may have saved, so never re-upload.
     lost_uploads: dict[str, RpcResponseUnavailableError] = {}
     project_created = project_id is None
+    sink = warning_sink if warning_sink is not None else []
 
     async def image_worker(
         client: Any,
@@ -765,6 +832,7 @@ async def run_image_batch(
             return done
         parent = batch_parent(item)
         reference: ImageRef | None = None
+        reference_file: Path | None = None
         if parent is not None:
             parent_outcome = results.get(parent)
             if parent_outcome is None or not parent_outcome.images:
@@ -778,6 +846,7 @@ async def run_image_batch(
                 results[item.index] = outcome
                 return outcome
             image = parent_outcome.images[0]
+            reference_file = next(iter(parent_outcome.saved_paths), None)
             reference = ImageRef(
                 name=image.media_name, display_name=image.display_name or "", in_project=True
             )
@@ -806,12 +875,12 @@ async def run_image_batch(
                         prompt=item,
                         status="fail",
                         error=f"reference upload failed: {type(exc).__name__}: {exc}",
-                        exit_code=resolve_exit_code(exc) if isinstance(exc, GFlowError) else 1,
+                        exit_code=legacy_exit_code_for(exc) if isinstance(exc, GFlowError) else 1,
                     )
                     results[item.index] = outcome
                     return outcome
                 uploads[item.ref] = cached
-            reference = cached
+            reference, reference_file = cached, Path(item.ref)
         outcome = await run_one_image_prompt(
             client=client,
             project_id=project_id,
@@ -822,16 +891,20 @@ async def run_image_batch(
             profile_name=_profile_name,
             profile_dir=profile_dir,
             command=_command,
-            project_title=project_title,
+            project_title=saved_title(sink, project_id, project_title),
             reference=reference,
             project_created=project_created,
+            reference_file=reference_file,
         )
         results[item.index] = outcome
         return outcome
 
     outcomes = await run_sequential_batch(
         profile_dir=profile_dir,
-        headless=headless,
+        # A run with any UI row launches headed for the whole run (SCENARIO.md row 34).
+        visibility=client_visibility(
+            get_settings(), [planned_row_route(item, transport) for item in prompts]
+        ),
         transport=transport,
         items=tuple(order_batch_rows(list(prompts))),
         continue_on_error=continue_on_error,
@@ -841,6 +914,7 @@ async def run_image_batch(
         output_dir=output_dir,
         jitter_range=jitter_range,
         project_id=project_id,
+        warning_sink=sink,
     )
     return sorted(outcomes, key=lambda outcome: outcome.index)
 
@@ -848,7 +922,7 @@ async def run_image_batch(
 async def run_sequential_batch(
     *,
     profile_dir: Path,
-    headless: bool,
+    visibility: BrowserVisibility,
     transport: str | None,
     items: tuple[Any, ...],
     continue_on_error: bool,
@@ -858,10 +932,12 @@ async def run_sequential_batch(
     client_factory: Callable[..., Any] | None = None,
     jitter_range: tuple[float, float] | None = None,
     project_id: str | None = None,
+    warning_sink: list[dict[str, str]] | None = None,
 ) -> list[BatchOutcome]:
     """Generic sequential orchestrator for Flow API batches.
 
-    ``project_id`` runs the batch in that existing project; otherwise one is created.
+    ``project_id`` runs the batch in that existing project; otherwise one is created,
+    and ``warning_sink`` receives its title warning when Flow kept another title (#1804).
 
     ``jitter_range`` paces submissions with a random ``uniform(min, max)`` sleep
     before every prompt after the first (anti-bot cadence, same contract as the
@@ -875,12 +951,12 @@ async def run_sequential_batch(
 
     outcomes: list[BatchOutcome] = []
     factory = client_factory or FlowApiClient
-    async with factory(profile_dir=profile_dir, headless=headless, transport=transport) as client:
-        run_project_id = (
-            project_id
-            if project_id is not None
-            else (await client.create_project(title=project_title)).project_id
-        )
+    async with factory(
+        profile_dir=profile_dir, visibility=visibility, transport=transport
+    ) as client:
+        run_project_id, title_warnings = await ensure_project(client, project_id, project_title)
+        if warning_sink is not None:
+            warning_sink.extend(title_warnings)
         for idx, item in enumerate(items):
             if idx > 0 and jitter_range and jitter_range[1] > 0:
                 delay = random.uniform(*jitter_range)  # noqa: S311 - pacing, not crypto
@@ -1271,7 +1347,14 @@ async def _process_ok_row(
             saved=saved,
         )
 
-    return BatchOutcome(index=item.index, prompt=item, status="ok", saved_paths=saved)
+    return BatchOutcome(
+        index=item.index,
+        prompt=item,
+        status="ok",
+        saved_paths=saved,
+        images=list(result.images),
+        warnings=saved_images_warnings(_to_request(item), result.images, saved),
+    )
 
 
 async def _download_results(
@@ -1365,7 +1448,7 @@ async def _download_results(
                 prompt=item,
                 status="fail",
                 error=f"{type(exc).__name__}: {exc}",
-                exit_code=resolve_exit_code(exc),
+                exit_code=legacy_exit_code_for(exc),
             )
         outcomes.append(outcome)
 
@@ -1375,7 +1458,6 @@ async def _download_results(
 async def run_manifest_image_batch(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     prompts: tuple[BatchPromptItem, ...],
     output_dir: Path,
@@ -1408,16 +1490,16 @@ async def run_manifest_image_batch(
             downloadable images before the failing prompt. The orchestrator
             downloads the partial results before re-raising so no paid credits
             are lost.
-        BatchIntegrityError: when the post-download file count does not match
-            the expected count (silent mis-delivery guard).
+        BatchIntegrityError: when fewer files were saved than the images Flow
+            returned (silent mis-delivery guard).
     """
     if jitter_range is None:
         jitter_range = resolve_jitter_range(None)
     output_dir.mkdir(parents=True, exist_ok=True)
     factory = client_factory or FlowApiClient
+    # The stay-mounted batch drives the Flow UI for every row: the UI-path visibility.
     async with factory(
         profile_dir=profile_dir,
-        headless=headless,
         transport=transport,
         out_dir=output_dir,
     ) as client:
@@ -1433,6 +1515,10 @@ async def run_manifest_image_batch(
 
         # Build per-prompt requests.
         requests = [_to_request(item) for item in prompts]
+        # This path drives the transport itself, past the client's own warning.
+        resolution = resolve_local_catalog(profile_dir)
+        for model in dict.fromkeys(request.model for request in requests):
+            warn_if_retiring(model, today=date.today(), resolution=resolution)
 
         # Single delegation — transport handles editor/listener/jitter logic.
         batch_start = time.monotonic()
@@ -1505,17 +1591,14 @@ async def run_manifest_image_batch(
             continue_on_error=continue_on_error,
         )
 
-        # Post-download integrity check.
+        # Post-download integrity check, against what Flow returned: a short reply is
+        # reported on the row (#1489), a file lost after it is not.
         ok_outcomes = [o for o in outcomes if o.status == "ok"]
-        expected_files = sum(
-            p.count for p, o in zip(prompts, outcomes, strict=False) if o.status == "ok"
-        )
+        expected_files = sum(len(o.images) for o in ok_outcomes)
         actual_files = sum(len(o.saved_paths) for o in ok_outcomes)
         if actual_files != expected_files:
             missing_indices = tuple(
-                p.index
-                for p, o in zip(prompts, outcomes, strict=False)
-                if o.status == "ok" and len(o.saved_paths) < p.count
+                o.index for o in ok_outcomes if len(o.saved_paths) < len(o.images)
             )
             raise BatchIntegrityError(
                 detail=f"expected {expected_files} files, got {actual_files}",
@@ -1524,6 +1607,23 @@ async def run_manifest_image_batch(
             )
 
         return outcomes
+
+
+def _row_status_and_detail(outcome: BatchOutcome) -> tuple[str, str]:
+    """The summary table's ``status`` and ``detail`` cells for one row."""
+    if outcome.status == "fail":
+        return "[red]FAIL[/red]", outcome.error or ""
+    if outcome.status not in ("ok", "resumed"):
+        return "[yellow]SKIPPED[/yellow]", outcome.error or "(not attempted)"
+    detail = " · ".join(safe_path_text(path) for path in outcome.saved_paths)
+    if outcome.status == "resumed":
+        return "[cyan]RESUMED[/cyan]", detail
+    saved, requested = len(outcome.saved_paths), outcome.prompt.count
+    if saved < requested:  # #1489
+        detail += f" · {saved} of {requested} images returned"
+    for warning in outcome.warnings:  # #1534
+        detail += f" · {safe_terminal_text(describe_result_warning(warning))}"
+    return "[green]OK[/green]", detail
 
 
 def render_image_batch_summary(outcomes: list[BatchOutcome], *, title: str) -> int:
@@ -1535,18 +1635,7 @@ def render_image_batch_summary(outcomes: list[BatchOutcome], *, title: str) -> i
     table.add_column("status")
     table.add_column("detail", overflow="fold")
     for outcome in outcomes:
-        if outcome.status == "ok":
-            detail = " · ".join(safe_path_text(path) for path in outcome.saved_paths)
-            status_str = "[green]OK[/green]"
-        elif outcome.status == "resumed":
-            detail = " · ".join(safe_path_text(path) for path in outcome.saved_paths)
-            status_str = "[cyan]RESUMED[/cyan]"
-        elif outcome.status == "fail":
-            detail = outcome.error or ""
-            status_str = "[red]FAIL[/red]"
-        else:
-            detail = outcome.error or "(not attempted)"
-            status_str = "[yellow]SKIPPED[/yellow]"
+        status_str, detail = _row_status_and_detail(outcome)
         table.add_row(
             str(outcome.index),
             safe_prompt_preview(outcome.prompt.text),
@@ -1555,12 +1644,11 @@ def render_image_batch_summary(outcomes: list[BatchOutcome], *, title: str) -> i
             safe_terminal_text(detail),
         )
     console.print(table)
-    succeeded = sum(1 for outcome in outcomes if outcome.status == "ok")
-    failed = sum(1 for outcome in outcomes if outcome.status == "fail")
-    skipped = sum(1 for outcome in outcomes if outcome.status == "skipped")
-    resumed = sum(1 for outcome in outcomes if outcome.status == "resumed")
+    tally = Counter(outcome.status for outcome in outcomes)
     console.print(
-        f"\n{succeeded}/{len(outcomes)} succeeded · {failed} failure(s) · {skipped} skipped"
-        + (f" · {resumed} resumed" if resumed else ""),
+        f"\n{tally['ok']}/{len(outcomes)} succeeded · {tally['fail']} failure(s)"
+        f" · {tally['skipped']} skipped"
+        + (f" · {tally['resumed']} resumed" if tally["resumed"] else ""),
     )
-    return max((outcome.exit_code for outcome in outcomes), default=0)
+    # Rows hold legacy codes so the priority between failures never depends on the mode.
+    return active_exit_code(max((outcome.exit_code for outcome in outcomes), default=0))

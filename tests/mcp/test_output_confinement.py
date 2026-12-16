@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from gflow_cli.config import reset_settings
+from gflow_cli.mcp import image_tools
 from gflow_cli.mcp import tools as tools_mod
 from gflow_cli.mcp.tools import _confine_to_output_dir  # pyright: ignore[reportPrivateUsage]
 
@@ -67,7 +68,21 @@ async def _call(tool: str, output: str) -> tuple[dict[str, Any], AsyncMock]:
         patch.object(tools_mod, "_run_generation_task", run),
         patch.object(tools_mod, "_resolve_and_validate_profile", return_value="default"),
     ):
-        result = await getattr(tools_mod, tool)(prompt="a dog", output=output)
+        result = await getattr(
+            (image_tools if tool == "gflow_generate_image" else tools_mod), tool
+        )(prompt="a dog", out_file=output)
+    return result, run
+
+
+async def _call_out_file(tool: str, out_file: str) -> tuple[dict[str, Any], AsyncMock]:
+    run = AsyncMock(return_value={"status": "completed"})
+    with (
+        patch.object(tools_mod, "_run_generation_task", run),
+        patch.object(tools_mod, "_resolve_and_validate_profile", return_value="default"),
+    ):
+        result = await getattr(
+            (image_tools if tool == "gflow_generate_image" else tools_mod), tool
+        )(prompt="a dog", out_file=out_file)
     return result, run
 
 
@@ -124,12 +139,33 @@ async def test_tool_refuses_the_output_dir_itself_before_it_exists(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", _TOOLS)
-async def test_tool_queues_a_relative_output_resolved_inside(output_dir: Path, tool: str) -> None:
-    _, run = await _call(tool, "sub/x.bin")
+async def test_tool_queues_a_relative_out_file_resolved_inside(output_dir: Path, tool: str) -> None:
+    _, run = await _call_out_file(tool, "sub/custom.png")
     run.assert_called_once()
     assert run.call_args.kwargs["payload"]["output_file"] == str(
-        (output_dir / "sub" / "x.bin").resolve()
+        (output_dir / "sub" / "custom.png").resolve()
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", _TOOLS)
+async def test_tool_rejects_retired_output_parameter(tool: str) -> None:
+    result = await getattr((image_tools if tool == "gflow_generate_image" else tools_mod), tool)(
+        prompt="a dog", output="legacy.png"
+    )
+    assert result["status"] == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", _TOOLS)
+@pytest.mark.parametrize("bad", ["../escaped/x.bin", "a/../../x.bin"])
+async def test_tool_refuses_an_escaping_out_file_before_queueing(
+    output_dir: Path, tool: str, bad: str
+) -> None:
+    result, run = await _call_out_file(tool, bad)
+    assert result["status"] == "error"
+    assert result["error"]["title"] == "Invalid Output"
+    run.assert_not_called()
 
 
 _MEDIA = "11111111-2222-3333-4444-555555555555"
@@ -150,9 +186,9 @@ async def test_upscale_refuses_an_escaping_out_dir(output_dir: Path, tool: str) 
         patch.object(tools_mod, "FlowApiClient") as client,
         patch.object(tools_mod, "_resolve_and_validate_profile", return_value="default"),
     ):
-        result = await getattr(tools_mod, tool)(
-            media_id=_MEDIA, project=_MEDIA, out_dir="../escaped"
-        )
+        result = await getattr(
+            (image_tools if tool == "gflow_generate_image" else tools_mod), tool
+        )(media_id=_MEDIA, project=_MEDIA, out_dir="../escaped")
     assert result["error"]["title"] == "Invalid out_dir"
     client.assert_not_called()
 

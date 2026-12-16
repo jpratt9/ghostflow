@@ -60,15 +60,15 @@ def test_small_doc_edit_does_not_warn(repo: Path) -> None:
 
 def test_deleted_dir_still_referenced_from_yaml_is_reported(repo: Path) -> None:
     (repo / ".github").mkdir()
-    (repo / ".github" / "labeler.yml").write_text(
-        'rules:\n  - directory: "/scripts/autopilot"\n', encoding="utf-8"
+    (repo / ".github" / "dependabot.yml").write_text(
+        'updates:\n  - directory: "/scripts/autopilot"\n', encoding="utf-8"
     )
-    _commit(repo, "labeler")
+    _commit(repo, "dependabot")
     _git(repo, "switch", "-q", "-c", "feature2")
     _git(repo, "rm", "-q", "-r", "scripts/autopilot")
     _commit(repo, "drop autopilot")
     findings = cd.orphaned_references("feature")
-    assert any(".github/labeler.yml:2" in f and "scripts/autopilot" in f for f in findings)
+    assert any(".github/dependabot.yml:2" in f and "scripts/autopilot" in f for f in findings)
 
 
 def test_top_level_dir_matches_as_a_path_not_a_word(repo: Path) -> None:

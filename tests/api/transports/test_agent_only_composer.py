@@ -80,11 +80,8 @@ HEALTHY = """
 
 
 async def _verdict(page: Page, markup: str) -> bool:
-    from gflow_cli.api.transports.migrated_composer import READY_ANCHOR
-
     await page.set_content(markup)
-    trigger = page.locator(READY_ANCHOR).first
-    return await MigratedComposer._is_agent_only_composer(page, trigger)  # pyright: ignore[reportPrivateUsage]
+    return await MigratedComposer._is_agent_only_composer(page)  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.asyncio
@@ -163,9 +160,9 @@ async def test_a_chip_that_mounts_late_is_not_called_agent_only(
 ) -> None:
     """Review: both facts are absences, so a slow classic mount (hidden trigger now, chip a
     second later) passed as agent-only and would have had account defaults written to it."""
-    from gflow_cli.api.transports import migrated_composer as mc
+    from gflow_cli.api.transports import _mc_agent_mode
 
-    monkeypatch.setattr(mc, "AGENT_ONLY_SETTLE_S", 0.6)
+    monkeypatch.setattr(_mc_agent_mode, "AGENT_ONLY_SETTLE_S", 0.6)
     late_chip = AGENT_ONLY + (
         "<script>setTimeout(() => document.body.insertAdjacentHTML('beforeend',"
         ' \'<button class="agent-mode-chip" aria-pressed="true"></button>\'), 200)</script>'

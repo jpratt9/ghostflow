@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
 from gflow_cli.auth.verification import (
     FlowSessionOutcome,
@@ -15,7 +16,7 @@ from gflow_cli.auth.verification import (
     verify_flow_profile,
     verify_flow_session,
 )
-from gflow_cli.errors import SecurityError
+from gflow_cli.errors import ProfileLockedError, SecurityError
 from tests.fixtures.settings_mock import NO_PROXY
 
 # Representative authenticated /api/auth/session body. Sanitised — no real
@@ -144,6 +145,12 @@ def _build_verify_mock(
 
 
 class TestVerifyFlowSession:
+    @pytest.fixture(autouse=True)
+    def _browser_cookie3_route(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """These tests drive the browser_cookie3 read, which macOS skips (see
+        tests/auth/test_cookies.py); run them on the non-macOS route there too."""
+        monkeypatch.setattr("gflow_cli.auth.cookies._SKIP_DIRECT_READ", False)
+
     @pytest.fixture
     def gflow_home(self, tmp_path: Path) -> Path:
         home = tmp_path / "gflow_home"
@@ -438,6 +445,12 @@ class TestVerifyFlowSession:
             ),
             patch.dict(sys.modules, {"browser_cookie3": fake_bc3, "httpx": fake_httpx}),
             patch("gflow_cli.auth.strategies.async_playwright", fake_async_playwright),
+            # The fallback is gated on Chrome being installed; a CI runner has it, a
+            # developer's Linux may not.
+            patch(
+                "gflow_cli.browser_manager.is_playwright_chrome_channel_available",
+                return_value=True,
+            ),
         ):
             mock_settings.return_value.home = gflow_home
             status = await verify_flow_profile(profile)
@@ -445,7 +458,9 @@ class TestVerifyFlowSession:
         assert status.outcome is FlowSessionOutcome.VERIFICATION_ERROR
 
     @pytest.mark.asyncio
-    async def test_dpapi_runtime_error_triggers_playwright_fallback(self, gflow_home: Path) -> None:
+    async def test_dpapi_runtime_error_triggers_playwright_fallback(
+        self, gflow_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Regression for fix #1: RuntimeError('Failed to decrypt the cipher text with DPAPI')
 
         browser-cookie3==0.20.1 raises RuntimeError (not BrowserCookieError) from
@@ -453,6 +468,9 @@ class TestVerifyFlowSession:
         This must be caught and re-raised as PermissionError so get_chrome_cookie_snapshot
         routes it to the Playwright fallback, not silently returns VERIFICATION_ERROR.
         """
+        monkeypatch.setattr(
+            "gflow_cli.browser_manager.is_playwright_chrome_channel_available", lambda: True
+        )
         profile = gflow_home / "profile_default"
         profile.mkdir()
         # Write chrome marker so the Playwright fallback is allowed.
@@ -503,6 +521,129 @@ class TestVerifyFlowSession:
         # DPAPI RuntimeError must trigger the Playwright fallback, yielding AUTHENTICATED.
         assert status.outcome is FlowSessionOutcome.AUTHENTICATED
         assert status.user_email == "test.user@example.com"
+
+    @pytest.mark.asyncio
+    async def test_macos_route_verifies_without_browser_cookie3(
+        self, gflow_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1400 on the #1397 route: current Chrome on macOS stores every cookie as v11,
+        which browser_cookie3 0.20.1 cannot read there. macOS never asks it: the real
+        SQLite store passes the header and quick_check, then the headless Chrome read
+        supplies the cookies and the session verifies end to end."""
+        import sqlite3
+
+        monkeypatch.setattr("gflow_cli.auth.cookies._SKIP_DIRECT_READ", True)
+        monkeypatch.setattr(
+            "gflow_cli.browser_manager.is_playwright_chrome_channel_available", lambda: True
+        )
+        profile = gflow_home / "profile_default"
+        jar = profile / "Default" / "Network" / "Cookies"
+        jar.parent.mkdir(parents=True)
+        conn = sqlite3.connect(jar)
+        conn.execute("create table cookies(x)")
+        conn.close()
+        (profile / ".gflow_browser_strategy").write_text("chrome", encoding="utf-8")
+
+        fake_bc3 = MagicMock()
+        fake_bc3.chrome.side_effect = AssertionError("v11 keys should only appear on Linux.")
+
+        fake_resp = MagicMock(status_code=200, text=AUTHENTICATED_BODY)
+        fake_client = MagicMock()
+        fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+        fake_client.__aexit__ = AsyncMock(return_value=False)
+        fake_client.get = AsyncMock(return_value=fake_resp)
+        fake_httpx = MagicMock()
+        fake_httpx.AsyncClient.return_value = fake_client
+
+        mock_ap, _ = _build_verify_mock(
+            cookies=[
+                {"name": "SAPISID", "value": "google", "domain": ".google.com"},
+                {
+                    "name": "__Secure-next-auth.session-token",
+                    "value": "flow-session",
+                    "domain": "labs.google",
+                },
+            ]
+        )
+
+        with (
+            patch("gflow_cli.auth.verification.get_settings", **NO_PROXY) as mock_settings,
+            patch.dict(sys.modules, {"browser_cookie3": fake_bc3, "httpx": fake_httpx}),
+            patch("gflow_cli.auth.strategies.async_playwright", mock_ap),
+        ):
+            mock_settings.return_value.home = gflow_home
+            status = await verify_flow_profile(profile, source="status")
+
+        assert status.outcome is FlowSessionOutcome.AUTHENTICATED
+        assert status.user_email == "test.user@example.com"
+        fake_bc3.chrome.assert_not_called()
+
+    def _fail_the_browser_read(self, monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
+        from gflow_cli.auth import cookies as cookies_mod
+
+        monkeypatch.setattr(cookies_mod, "_SKIP_DIRECT_READ", False)
+        monkeypatch.setattr(
+            cookies_mod, "_get_chrome_cookies3", MagicMock(side_effect=PermissionError("x"))
+        )
+        monkeypatch.setattr(
+            cookies_mod, "_get_chrome_cookies_playwright", AsyncMock(side_effect=failure)
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            ProfileLockedError(
+                detail="profile is locked (held)",
+                remediation_hint="set GFLOW_CLI_LEASE_WAIT_SECONDS to wait for the holder",
+            ),
+            ProfileLockedError(
+                detail="Chrome reports the profile dir is already in use",
+                remediation_hint="Close the Chrome window that is using this profile",
+            ),
+        ],
+        ids=["gflow-lease", "chrome-holds-it"],
+    )
+    async def test_a_held_profile_raises_its_own_profile_locked_error(
+        self, gflow_home: Path, monkeypatch: pytest.MonkeyPatch, failure: ProfileLockedError
+    ) -> None:
+        """#1400 item 1: a profile another gflow process leases, or a Chrome window
+        holds, is not a network fault. Each raise site's own remediation (the lease's
+        owner and GFLOW_CLI_LEASE_WAIT_SECONDS, or the Chrome window) must reach the
+        user, so the typed error propagates instead of becoming VERIFICATION_ERROR."""
+        profile = gflow_home / "profile_default"
+        profile.mkdir()
+        self._fail_the_browser_read(monkeypatch, failure)
+
+        with patch("gflow_cli.auth.verification.get_settings", **NO_PROXY) as mock_settings:
+            mock_settings.return_value.home = gflow_home
+            with pytest.raises(ProfileLockedError) as raised:
+                await verify_flow_profile(profile, source="status")
+
+        assert raised.value is failure
+
+    @pytest.mark.asyncio
+    async def test_a_browser_read_that_cannot_run_is_local_and_names_its_class(
+        self, gflow_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1400 item 1: the headless cookie read failed (a launch error, a timeout, a
+        read-only profile, a cookies() failure). Local, not the network; the detail
+        names the error class and never its text."""
+        profile = gflow_home / "profile_default"
+        profile.mkdir()
+        self._fail_the_browser_read(
+            monkeypatch, PlaywrightError("secret-ish launch text /home/someone")
+        )
+
+        with patch("gflow_cli.auth.verification.get_settings", **NO_PROXY) as mock_settings:
+            mock_settings.return_value.home = gflow_home
+            status = await verify_flow_profile(profile, source="status")
+
+        assert status.outcome is FlowSessionOutcome.PROFILE_UNAVAILABLE
+        assert "could not run" in status.detail
+        assert "(Error)" in status.detail
+        assert "network" not in status.detail.lower()
+        assert "launch text" not in status.detail
 
     @pytest.mark.asyncio
     async def test_httpx_retryable_status_retried_then_verification_error(
@@ -567,6 +708,32 @@ class TestVerifyFlowSession:
             mock_settings.return_value.home = gflow_home
             status = await verify_flow_session(profile, source="chrome")
         assert status.outcome is FlowSessionOutcome.GOOGLE_SESSION_ONLY
+
+    @pytest.mark.asyncio
+    async def test_migrated_host_fallback_success_logs_at_info(self, gflow_home: Path) -> None:
+        """#1400: the normal path on a flow.google.com profile is not a warning."""
+        from structlog.testing import capture_logs
+
+        profile = gflow_home / "profile_default"
+        profile.mkdir()
+        fallback = FlowSessionStatus(
+            outcome=FlowSessionOutcome.AUTHENTICATED, user_email="a@b.co", source="chrome"
+        )
+        with (
+            patch(
+                "gflow_cli.auth.verification.fetch_flow_session_httpx",
+                AsyncMock(return_value=(200, "{}", True)),
+            ),
+            patch(
+                "gflow_cli.auth.verification._verify_migrated_host_fallback",
+                AsyncMock(return_value=fallback),
+            ),
+            capture_logs() as logs,
+        ):
+            status = await verify_flow_profile(profile)
+        assert status is fallback
+        events = [e for e in logs if e["event"] == "auth_migrated_host_fallback_authenticated"]
+        assert [e["log_level"] for e in events] == ["info"]
 
     @pytest.mark.asyncio
     async def test_no_session(self, gflow_home: Path) -> None:
@@ -713,7 +880,7 @@ class TestVerifyFlowSessionEngineDowngrade:
         profile = gflow_home / "profile_default"
         profile.mkdir()
         (profile / "Last Version").write_text("999.0.0.0", encoding="utf-8")
-        monkeypatch.setattr(bm, "installed_chromium_version", lambda: "149.0.7827.55")
+        monkeypatch.setattr(bm, "installed_chromium_version", lambda *_args: "149.0.7827.55")
 
         mock_ap, mock_ctx = _build_verify_mock()
         with (
@@ -725,6 +892,41 @@ class TestVerifyFlowSessionEngineDowngrade:
         assert status.outcome is FlowSessionOutcome.VERIFICATION_ERROR
         mock_ap.return_value.__aenter__.assert_not_awaited()
         mock_ctx.cookies.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_configured_binary_reaches_the_guard_without_the_default_channel(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The guard must see what is launched. It used to receive the parameter's
+        default channel "chrome" while the launch used a configured binary, which made
+        it return early and skip the compare entirely."""
+        import gflow_cli.browser_manager as bm
+
+        gflow_home = tmp_path / "gflow_home"
+        gflow_home.mkdir()
+        profile = gflow_home / "profile_default"
+        profile.mkdir()
+        binary = tmp_path / "helium-browser"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        binary.chmod(0o755)
+        monkeypatch.setenv("CHROME_BINARY", str(binary))
+
+        seen: list[tuple[object, object]] = []
+        monkeypatch.setattr(
+            bm,
+            "ensure_profile_engine_compatible",
+            lambda _p, channel, **kw: seen.append((channel, kw.get("executable_path"))),
+        )
+        mock_ap, _mock_ctx = _build_verify_mock()
+        with (
+            patch("gflow_cli.auth.verification.get_settings", **NO_PROXY) as mock_settings,
+            patch("gflow_cli.auth.strategies.async_playwright", mock_ap),
+        ):
+            mock_settings.return_value.home = gflow_home
+            # channel defaults to "chrome" here, as the standalone verifier uses it
+            await verify_flow_session(profile)
+
+        assert seen == [(None, str(binary))]
 
 
 # ---------------------------------------------------------------------------
@@ -782,6 +984,21 @@ class TestMigratedHostFallback:
     GOOGLE_SESSION_ONLY. Every case below is about NOT upgrading something that
     should not be — an oracle that says yes too easily is worse than none.
     """
+
+    @pytest.mark.asyncio
+    async def test_a_bad_browser_override_propagates_as_configuration_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gflow_cli.auth.verification import _verify_migrated_host_fallback
+        from gflow_cli.errors import ConfigurationError
+
+        def invalid(_profile: Path) -> dict[str, str]:
+            raise ConfigurationError("CHROME_BINARY is invalid")
+
+        monkeypatch.setattr("gflow_cli.browser_manager.launch_browser_identity", invalid)
+
+        with pytest.raises(ConfigurationError, match="CHROME_BINARY"):
+            await _verify_migrated_host_fallback(tmp_path, "status")
 
     @staticmethod
     def _patch(monkeypatch: pytest.MonkeyPatch, mock_ap: MagicMock) -> None:
@@ -948,7 +1165,7 @@ class TestMigratedHostFallbackChannel:
         guarded: list[str | None] = []
         monkeypatch.setattr(
             "gflow_cli.browser_manager.ensure_profile_engine_compatible",
-            lambda _p, channel: guarded.append(channel),
+            lambda _p, channel, **_kw: guarded.append(channel),
         )
 
         result = await _verify_migrated_host_fallback(tmp_path, "t")
@@ -972,14 +1189,68 @@ class TestMigratedHostFallbackChannel:
         mock_ap = _migrated_mock()
         monkeypatch.setattr("gflow_cli.auth.strategies.async_playwright", mock_ap)
 
-        def _refuse(_profile_dir: Path, _channel: str | None) -> None:
+        refused: list[dict[str, object]] = []
+
+        def _refuse(_profile_dir: Path, _channel: str | None, **kwargs: object) -> None:
+            refused.append(kwargs)
             raise ProfileEngineDowngradeError("older bundled Chromium")
 
         monkeypatch.setattr("gflow_cli.browser_manager.ensure_profile_engine_compatible", _refuse)
 
-        assert await _verify_migrated_host_fallback(tmp_path, "t") is None
+        with pytest.raises(ProfileEngineDowngradeError):
+            await _verify_migrated_host_fallback(tmp_path, "t")
+        assert refused == [{"executable_path": None}]
         pw = mock_ap.return_value.__aenter__.return_value
         pw.chromium.launch_persistent_context.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_playwright_launch_failure_returns_profile_unavailable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1640: Playwright launch/read errors yield PROFILE_UNAVAILABLE, not signed-out."""
+        from playwright._impl._errors import TargetClosedError
+
+        from gflow_cli.auth.verification import _verify_migrated_host_fallback
+
+        mock_ap = _migrated_mock()
+        pw = mock_ap.return_value.__aenter__.return_value
+        pw.chromium.launch_persistent_context = AsyncMock(
+            side_effect=TargetClosedError("Target page, context or browser has been closed")
+        )
+        monkeypatch.setattr("gflow_cli.auth.strategies.async_playwright", mock_ap)
+
+        status = await _verify_migrated_host_fallback(tmp_path, "t")
+
+        assert status is not None
+        assert status.outcome is FlowSessionOutcome.PROFILE_UNAVAILABLE
+        assert status.cause == "TargetClosedError"
+        assert "(TargetClosedError)" in status.detail
+        assert "closed" not in status.detail
+
+    @pytest.mark.asyncio
+    async def test_a_held_profile_propagates_profile_locked_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1640: lease contention and Chrome-in-use propagate ProfileLockedError."""
+        from gflow_cli.auth.verification import _verify_migrated_host_fallback
+        from gflow_cli.profile_lease import ProfileLease
+
+        mock_ap = _migrated_mock()
+        monkeypatch.setattr("gflow_cli.auth.strategies.async_playwright", mock_ap)
+
+        with ProfileLease(tmp_path), pytest.raises(ProfileLockedError):
+            await _verify_migrated_host_fallback(tmp_path, "t")
+        mock_ap.return_value.__aenter__.return_value.chromium.launch_persistent_context.assert_not_awaited()
+
+        pw = mock_ap.return_value.__aenter__.return_value
+        pw.chromium.launch_persistent_context = AsyncMock(
+            side_effect=PlaywrightError(
+                "ProcessSingleton: The profile appears to be in use by another Chromium process; "
+                "profile is already in use by another instance"
+            )
+        )
+        with pytest.raises(ProfileLockedError, match="already in use"):
+            await _verify_migrated_host_fallback(tmp_path, "t")
 
 
 class TestFindEmails:
@@ -1133,6 +1404,63 @@ class TestLabsSessionGone:
         status = await verify_flow_profile(profile, source="t")
         assert status.outcome is FlowSessionOutcome.VERIFICATION_ERROR
         probe.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_bad_browser_override_propagates_as_configuration_error(
+        self, gflow_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gflow_cli.errors import ConfigurationError
+
+        profile = self._labs(monkeypatch, 410, gflow_home)
+        monkeypatch.setattr(
+            "gflow_cli.auth.verification.fetch_flow_session_httpx",
+            AsyncMock(side_effect=ConfigurationError("CHROME_BINARY is invalid")),
+        )
+
+        with pytest.raises(ConfigurationError, match="CHROME_BINARY"):
+            await verify_flow_profile(profile, source="status")
+
+    @pytest.mark.asyncio
+    async def test_a_gone_labs_oracle_with_unavailable_probe_is_profile_unavailable(
+        self, gflow_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1640: a Playwright failure in migrated fallback surfaces PROFILE_UNAVAILABLE."""
+        from structlog.testing import capture_logs
+
+        profile = self._labs(monkeypatch, 410, gflow_home)
+        mock_ap = _migrated_mock()
+        mock_ap.return_value.__aenter__.return_value.chromium.launch_persistent_context = AsyncMock(
+            side_effect=PlaywrightError("TargetClosedError /secret/profile/path")
+        )
+        monkeypatch.setattr("gflow_cli.auth.strategies.async_playwright", mock_ap)
+
+        with (
+            patch("gflow_cli.auth.verification.get_settings", **NO_PROXY) as mock_settings,
+            capture_logs() as logs,
+        ):
+            mock_settings.return_value.home = gflow_home
+            status = await verify_flow_profile(profile, source="status")
+
+        assert status.outcome is FlowSessionOutcome.PROFILE_UNAVAILABLE
+        assert status.cause == "Error"
+        assert "/secret/profile/path" not in status.detail
+        assert not [e for e in logs if e["event"] == "auth_migrated_host_fallback_authenticated"]
+
+    @pytest.mark.asyncio
+    async def test_a_gone_labs_oracle_with_held_profile_raises_profile_locked(
+        self, gflow_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1640: holding ProfileLease stops verify_flow_profile from reporting signed out."""
+        from gflow_cli.profile_lease import ProfileLease
+
+        profile = self._labs(monkeypatch, 410, gflow_home)
+        mock_ap = _migrated_mock()
+        monkeypatch.setattr("gflow_cli.auth.strategies.async_playwright", mock_ap)
+
+        with patch("gflow_cli.auth.verification.get_settings", **NO_PROXY) as mock_settings:
+            mock_settings.return_value.home = gflow_home
+            with ProfileLease(profile), pytest.raises(ProfileLockedError):
+                await verify_flow_profile(profile, source="status")
 
 
 @pytest.mark.parametrize(

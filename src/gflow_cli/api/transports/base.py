@@ -10,13 +10,19 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from playwright.async_api import Page
 
-    from gflow_cli.api.dto import GeneratedImage
+    from gflow_cli.api.dto import GeneratedImage, GenerationCheckpointObserver
     from gflow_cli.api.image import GenerateImageRequest
-    from gflow_cli.api.video import GenerateVideoRequest, VideoResult, VideoStartedCallback
+    from gflow_cli.api.video import (
+        EditVideoRequest,
+        GenerateVideoRequest,
+        VideoResult,
+        VideoStartedCallback,
+    )
 
 
 class GenerationRequestRecorder(Protocol):
@@ -80,6 +86,17 @@ class SupportsTransportSetup(Protocol):
     """
 
     def apply_setup(self, config: TransportSetup) -> None: ...
+
+
+@runtime_checkable
+class SupportsQuiesce(Protocol):
+    """A transport whose in-flight work can be drained for a browser relaunch.
+
+    ``quiesce()`` blocks new starts and, on entry, waits until every in-flight
+    attempt has finished; new starts resume when the context exits.
+    """
+
+    def quiesce(self) -> AbstractAsyncContextManager[None]: ...
 
 
 class FlowTransportStrategy(Protocol):
@@ -159,4 +176,23 @@ class VideoCapableTransport(Protocol):
         ``name_resolver`` (#546): optional sync callable, media UUID -> current
         Flow display name, consulted on an i2v frame picker-search miss.
         """
+        raise NotImplementedError
+
+
+@runtime_checkable
+class VideoEditCapableTransport(Protocol):
+    """Mixin protocol for transports that support video-to-video editing."""
+
+    async def edit_video(  # noqa: PLR0913
+        self,
+        *,
+        request: EditVideoRequest,
+        project_id: str,
+        out_dir: Path | None,
+        poll_timeout_s: float,
+        download: bool,
+        on_started: VideoStartedCallback | None = None,
+        on_checkpoint: GenerationCheckpointObserver | None = None,
+    ) -> VideoResult:
+        """Drive Flow's video-to-video edit UI and return the resulting clip."""
         raise NotImplementedError

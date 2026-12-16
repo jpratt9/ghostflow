@@ -15,17 +15,31 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from gflow_cli.telemetry import NOTICE_VERSION
+from tests.e2e._redacted_env import RedactedEnv
+from tests.e2e.conftest import InstalledGFlow
+
 pytestmark = [pytest.mark.e2e, pytest.mark.e2e_telemetry]
 
-WRANGLER_DIR = Path(r"C:\development\github\gflow-telemetry-endpoint")
+ENDPOINT_DIR_ENV = "GFLOW_CLI_E2E_TELEMETRY_ENDPOINT_DIR"
+DEFAULT_WRANGLER_DIR = Path(r"C:\development\github\gflow-telemetry-endpoint")
+
+
+def resolve_wrangler_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve the telemetry endpoint checkout directory from env or the default path."""
+    source = os.environ if env is None else env
+    raw = source.get(ENDPOINT_DIR_ENV, "").strip()
+    return Path(raw) if raw else DEFAULT_WRANGLER_DIR
+
+
+WRANGLER_DIR = resolve_wrangler_dir()
 CLOUDFLARE_ACCOUNT_ID = "6e84ee0d4c899e5b5fa648302e0bfba9"
 
 # Spec allow-listed fields + edge country + crosses + reports
@@ -50,6 +64,8 @@ ALLOWED_D1_FIELDS = {
     "mcp_clients",
     "crashes",
     "tools",
+    "engines",
+    "hosts",
     "country",
     "reports",
     "x:os_exit",
@@ -62,27 +78,57 @@ ALLOWED_D1_FIELDS = {
 _USED_WEEKS: set[str] = set()
 _USED_HOMES: set[Path] = set()
 
-CI_VARS = {
-    "CI",
-    "GITHUB_ACTIONS",
-    "CONTINUOUS_INTEGRATION",
-    "TRAVIS",
-    "CIRCLECI",
-    "APPVEYOR",
-    "BUILDKITE",
-    "GITLAB_CI",
-}
+_CLEAN_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "SYSTEMDRIVE",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+    }
+)
+
+_WIN_PTY_DRIVER = (
+    "import json, os, sys\n"
+    "from winpty import PtyProcess\n"
+    "cmd = json.loads(sys.argv[1])\n"
+    "cwd = sys.argv[2]\n"
+    "proc = PtyProcess.spawn(cmd, env=dict(os.environ), cwd=cwd)\n"
+    "proc.wait()\n"
+    "sys.stdout.write(proc.read())\n"
+)
 
 
-def is_live_enabled() -> bool:
-    """Whether live Cloudflare endpoint testing is opted in and wrangler is available."""
-    if os.environ.get("GFLOW_CLI_E2E_RUN_TELEMETRY_UPLOAD") != "1":
-        return False
-    if not os.environ.get("CLOUDFLARE_ACCOUNT_ID"):
-        return False
+def _has_wrangler(cwd: Path | None = None) -> bool:
+    """Whether `npx wrangler --version` succeeds."""
     try:
         res = subprocess.run(
             ["npx", "wrangler", "--version"],
+            cwd=str(cwd) if cwd is not None and cwd.is_dir() else None,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
@@ -93,139 +139,87 @@ def is_live_enabled() -> bool:
         return False
 
 
+def is_live_enabled() -> bool:
+    """Whether live Cloudflare endpoint testing is opted in and wrangler is available."""
+    if os.environ.get("GFLOW_CLI_E2E_RUN_TELEMETRY_UPLOAD") != "1":
+        return False
+    if not os.environ.get("CLOUDFLARE_ACCOUNT_ID"):
+        return False
+    if not WRANGLER_DIR.is_dir():
+        return False
+    return _has_wrangler(WRANGLER_DIR)
+
+
+def local_worker_skip_reason(
+    wrangler_dir: Path | None = None,
+    *,
+    wrangler_check: Callable[[Path], bool] = _has_wrangler,
+) -> str | None:
+    """Return a skip reason when the local Worker prerequisites are missing, else None."""
+    endpoint_dir = WRANGLER_DIR if wrangler_dir is None else wrangler_dir
+    if not endpoint_dir.is_dir():
+        return (
+            f"Local Worker test requires an endpoint checkout at {endpoint_dir} "
+            f"(set {ENDPOINT_DIR_ENV} to the gflow-telemetry-endpoint checkout) "
+            "and functional npx wrangler"
+        )
+    if not wrangler_check(endpoint_dir):
+        return (
+            f"Local Worker test requires functional npx wrangler in {endpoint_dir} "
+            f"(override checkout path via {ENDPOINT_DIR_ENV})"
+        )
+    return None
+
+
+# Evaluate liveness once at collection so requires_live and D1 cleanup never diverge (#1743).
+LIVE_ENABLED = is_live_enabled()
+
 requires_live = pytest.mark.skipif(
-    not is_live_enabled(),
+    not LIVE_ENABLED,
     reason=(
         "Live upload requires GFLOW_CLI_E2E_RUN_TELEMETRY_UPLOAD=1, "
-        "CLOUDFLARE_ACCOUNT_ID, and functional npx wrangler"
+        "CLOUDFLARE_ACCOUNT_ID, an endpoint checkout "
+        f"({ENDPOINT_DIR_ENV}), and functional npx wrangler"
     ),
 )
 
 
-@dataclass(frozen=True)
-class InstalledGFlow:
-    gflow: Path
-    python: Path
-    venv_dir: Path
-
-
 @pytest.fixture(scope="module")
-def installed_gflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[InstalledGFlow]:
-    """Build a wheel from this worktree root, install into a fresh venv, and yield binaries."""
-    worktree_root = Path(__file__).resolve().parent.parent.parent
-    dist_dir = tmp_path_factory.mktemp("dist")
-    venv_dir = tmp_path_factory.mktemp("venv")
-
-    # 1. Build wheel into <tmp>/dist
-    build_res = subprocess.run(
-        ["uv", "build", "--wheel", "-o", str(dist_dir)],
-        cwd=str(worktree_root),
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert build_res.returncode == 0, f"uv build failed:\n{build_res.stderr}"
-
-    wheel_files = list(dist_dir.glob("gflow_cli-*.whl"))
-    assert len(wheel_files) == 1, f"Expected 1 wheel in {dist_dir}, found: {wheel_files}"
-    wheel_path = wheel_files[0]
-
-    # 2. Create fresh venv with python 3.12
-    venv_res = subprocess.run(
-        ["uv", "venv", str(venv_dir), "--python", "3.12"],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert venv_res.returncode == 0, f"uv venv failed:\n{venv_res.stderr}"
-
-    if sys.platform == "win32":
-        venv_python = venv_dir / "Scripts" / "python.exe"
-        venv_gflow = venv_dir / "Scripts" / "gflow.exe"
-    else:
-        venv_python = venv_dir / "bin" / "python"
-        venv_gflow = venv_dir / "bin" / "gflow"
-
-    assert venv_python.exists(), f"Python binary not found at {venv_python}"
-
-    # Install dependencies by installing the wheel
-    install_res = subprocess.run(
-        ["uv", "pip", "install", "--python", str(venv_python), str(wheel_path)],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert install_res.returncode == 0, f"uv pip install failed:\n{install_res.stderr}"
-
-    # Reinstall with --no-index --find-links to simulate index install (no direct_url.json)
-    force_res = subprocess.run(
-        [
-            "uv",
-            "pip",
-            "install",
-            "--python",
-            str(venv_python),
-            "--no-index",
-            "--find-links",
-            str(dist_dir),
-            "--no-deps",
-            "--reinstall",
-            "gflow-cli",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert force_res.returncode == 0, f"uv pip reinstall failed:\n{force_res.stderr}"
-    assert venv_gflow.exists(), f"gflow binary not found at {venv_gflow}"
-
-    # On Windows, install pywinpty into the temp venv for real PTY tests
+def installed_gflow(installed_gflow: InstalledGFlow) -> InstalledGFlow:
+    """The shared installed wheel, plus pywinpty on Windows for the real PTY tests."""
     if sys.platform == "win32":
         winpty_res = subprocess.run(
-            ["uv", "pip", "install", "--python", str(venv_python), "pywinpty"],
+            ["uv", "pip", "install", "--python", str(installed_gflow.python), "pywinpty"],
             capture_output=True,
             text=True,
             timeout=600,
         )
         assert winpty_res.returncode == 0, f"Failed to install pywinpty:\n{winpty_res.stderr}"
-
-    # Assert package verification
-    sysconfig_res = subprocess.run(
-        [str(venv_python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    site_packages = Path(sysconfig_res.stdout.strip())
-    telemetry_file = site_packages / "gflow_cli" / "telemetry.py"
-    assert telemetry_file.is_file(), f"telemetry.py missing at {telemetry_file}"
-
-    direct_urls = list(site_packages.glob("gflow_cli-*.dist-info/direct_url.json"))
-    assert not direct_urls, f"direct_url.json found (expected index install): {direct_urls}"
-
-    yield InstalledGFlow(gflow=venv_gflow, python=venv_python, venv_dir=venv_dir)
+    return installed_gflow
 
 
-@pytest.fixture
-def clean_home(tmp_path: Path) -> tuple[Path, dict[str, str]]:
-    """Isolated home directory and scrubbed environment."""
-    home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("GFLOW_CLI_") and k != "DO_NOT_TRACK" and k not in CI_VARS
-    }
+def build_clean_env(home: Path, base_env: Mapping[str, str] | None = None) -> RedactedEnv:
+    """Build a minimal RedactedEnv keeping only OS variables needed to run gflow."""
+    source = os.environ if base_env is None else base_env
+    env = RedactedEnv({k: v for k, v in source.items() if k.upper() in _CLEAN_ENV_ALLOWLIST})
     env["GFLOW_CLI_HOME"] = str(home)
     env["GFLOW_CLI_UPDATE_CHECK"] = "0"
     env["PYTHONUTF8"] = "1"
     env["TZ"] = "America/New_York"
-    return home, env
+    return env
+
+
+@pytest.fixture
+def clean_home(tmp_path: Path) -> tuple[Path, RedactedEnv]:
+    """Isolated home directory and minimal scrubbed environment."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    return home, build_clean_env(home)
 
 
 def run_d1_sql(sql: str) -> list[dict[str, Any]]:
     """Execute SQL query against remote D1 database via wrangler and return results."""
-    env = dict(os.environ)
+    env = RedactedEnv(os.environ)
     env["CLOUDFLARE_ACCOUNT_ID"] = CLOUDFLARE_ACCOUNT_ID
     cmd = [
         "npx",
@@ -254,7 +248,7 @@ def run_d1_sql(sql: str) -> list[dict[str, Any]]:
     return []
 
 
-def _endpoint_test_env(home: Path, env: dict[str, str], endpoint: str) -> dict[str, str]:
+def _endpoint_test_env(home: Path, env: dict[str, str], endpoint: str) -> RedactedEnv:
     """Inject the loopback URL in the test process that starts the detached sender."""
     hook = home / "test-endpoint-hook"
     hook.mkdir(parents=True, exist_ok=True)
@@ -274,7 +268,7 @@ def _endpoint_test_env(home: Path, env: dict[str, str], endpoint: str) -> dict[s
         "subprocess.Popen = _P\n",
         encoding="utf-8",
     )
-    child_env = dict(env)
+    child_env = RedactedEnv(env)
     child_env["PYTHONPATH"] = os.pathsep.join(
         part for part in (str(hook), env.get("PYTHONPATH", "")) if part
     )
@@ -348,17 +342,11 @@ def run_in_pty(
     installed_gflow: InstalledGFlow, cmd: list[str], env: dict[str, str], cwd: Path
 ) -> str:
     """Run command under a real pseudo-terminal and return combined output."""
+    safe_env = env if isinstance(env, RedactedEnv) else RedactedEnv(env)
     if sys.platform == "win32":
-        driver = f"""
-import sys
-from winpty import PtyProcess
-
-proc = PtyProcess.spawn({cmd!r}, env={env!r}, cwd={str(cwd)!r})
-proc.wait()
-sys.stdout.write(proc.read())
-"""
         res = subprocess.run(
-            [str(installed_gflow.python), "-c", driver],
+            [str(installed_gflow.python), "-c", _WIN_PTY_DRIVER, json.dumps(cmd), str(cwd)],
+            env=safe_env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -376,7 +364,7 @@ sys.stdout.write(proc.read())
                 stdout=slave,
                 stderr=slave,
                 cwd=str(cwd),
-                env=env,
+                env=safe_env,
                 close_fds=True,
             )
             os.close(slave)
@@ -433,7 +421,7 @@ with sqlite3.connect(home / 'telemetry.db') as con:
     if {with_notice}:
         con.execute(
             "INSERT OR REPLACE INTO meta VALUES (?, ?)",
-            ('notice_seen_version', '2')
+            ('notice_seen_version', str(telemetry.NOTICE_VERSION))
         )
         con.execute(
             "INSERT OR REPLACE INTO meta VALUES (?, ?)",
@@ -447,6 +435,12 @@ with sqlite3.connect(home / 'telemetry.db') as con:
         "INSERT INTO counters (week, surface, kind, key, n) VALUES (?, 'cli', 'exit', ?, 1)",
         (week, '{marker} 0')
     )
+    # #1326: a browser run's facts, so the live post carries both new maps.
+    for kind, key in (('engine', 'patchright'), ('host', 'flow')):
+        con.execute(
+            "INSERT INTO counters (week, surface, kind, key, n) VALUES (?, 'cli', ?, ?, 1)",
+            (week, kind, key)
+        )
 
 print(week)
 """
@@ -467,7 +461,7 @@ print(week)
 @contextmanager
 def exact_d1_cleanup(week: str, home: Path) -> Iterator[None]:
     """Snapshot totals for week before test, and subtract exact delta after test."""
-    if not is_live_enabled():
+    if not LIVE_ENABLED:
         yield
         return
     # Residual risk: a real client posting the same old week within the same seconds.
@@ -496,7 +490,10 @@ def exact_d1_cleanup(week: str, home: Path) -> Iterator[None]:
                     )
             if stmts:
                 run_d1_sql(" ".join(stmts))
+        except Exception as exc:
+            print(f"\n[D1_CLEANUP] Totals cleanup error for week {week}: {exc}", file=sys.stderr)
 
+        try:
             db_path = home / "telemetry.db"
             if db_path.exists():
                 with sqlite3.connect(db_path) as con:
@@ -510,14 +507,14 @@ def exact_d1_cleanup(week: str, home: Path) -> Iterator[None]:
                         seen_stmts.append(f"DELETE FROM seen WHERE report_id = '{escaped_r_id}';")
                     run_d1_sql(" ".join(seen_stmts))
         except Exception as exc:
-            print(f"\n[D1_CLEANUP] Cleanup error for week {week}: {exc}", file=sys.stderr)
+            print(f"\n[D1_CLEANUP] Seen cleanup error for week {week}: {exc}", file=sys.stderr)
 
 
 @pytest.fixture(scope="module", autouse=True)
 def d1_cleanup() -> Iterator[None]:
     """Module-level cleanup: delete test rows from seen and record final counts."""
     yield
-    if not is_live_enabled():
+    if not LIVE_ENABLED:
         return
     try:
         report_ids: set[str] = set()
@@ -564,14 +561,14 @@ def test_notice_prints_once_in_a_real_tty_and_nothing_is_sent(
     # Verify local DB: notice recorded, nothing sent
     with sqlite3.connect(home / "telemetry.db") as con:
         meta = dict(con.execute("SELECT key, value FROM meta"))
-        assert meta.get("notice_seen_version") == "2"
+        assert meta.get("notice_seen_version") == str(NOTICE_VERSION)
         assert "last_attempt" not in meta
 
         row = con.execute("SELECT sent_at FROM reports WHERE week = ?", (week,)).fetchone()
         assert row is None or row[0] is None, f"Expected sent_at NULL, got {row}"
 
     # If live is enabled, assert D1 has no row for this marker after 20 s
-    if is_live_enabled():
+    if LIVE_ENABLED:
         time.sleep(20)
         d1_rows = run_d1_sql(
             f"SELECT count(*) AS count FROM totals WHERE week = '{week}' AND key = 'cli|{marker}'"
@@ -692,6 +689,10 @@ def test_one_real_post_lands_in_d1_from_a_command_that_exits_at_once(
             f"Missing marker command key cli|{marker}: {totals_rows}"
         )
         assert report_row and report_row[0].get("n") == 1, f"Missing reports/all: {totals_rows}"
+        # #1326: the deployed endpoint stores both new maps.
+        assert {("engines", "patchright"), ("hosts", "flow")} <= {
+            (r.get("field"), r.get("key")) for r in totals_rows
+        }, f"Missing engines/hosts rows: {totals_rows}"
 
         # Assert every field is in the allow-list
         fields = {r["field"] for r in totals_rows}
@@ -758,7 +759,11 @@ def test_eu_region_needs_consent_then_uploads(
                 "SELECT value FROM meta WHERE key = 'notice_seen_at'"
             ).fetchone()
             if notice_at_row:
-                (home / "telemetry.consent").write_text(notice_at_row[0], encoding="utf-8")
+                from gflow_cli.telemetry import NOTICE_VERSION
+
+                (home / "telemetry.consent").write_text(
+                    f"{notice_at_row[0]}\n{NOTICE_VERSION}", encoding="utf-8"
+                )
 
         second = subprocess.run(command, cwd=str(home), env=env, capture_output=True, text=True)
         assert second.returncode == 0, second.stderr
@@ -876,6 +881,9 @@ def test_410_stops_the_client_for_good(
     tmp_path: Path,
 ) -> None:
     """A local stopped Worker disables upload and the client sends no later week."""
+    skip_reason = local_worker_skip_reason()
+    if skip_reason is not None:
+        pytest.skip(skip_reason)
     home, env = clean_home
     week1, _ = seed_telemetry_db(installed_gflow, home, env, with_notice=True, weeks_ago=48)
     with stopped_local_worker(tmp_path) as (endpoint, log_path):

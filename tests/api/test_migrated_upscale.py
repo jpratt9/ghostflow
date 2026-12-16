@@ -14,6 +14,7 @@ from gflow_cli.errors import (
     TransportTimeoutError,
     UiSelectorDriftError,
     UpscaleUnavailableError,
+    WafRejectionError,
     WireFormatError,
 )
 from tests.api._upscale_fakes import BATCHEXECUTE_URL, FakeItem, emit_response, fake_page
@@ -46,11 +47,11 @@ async def _run(page, resolution=TargetResolution.RES_2K, timeout_s=5.0) -> bytes
     )
 
 
-def _replying_item(text: str, body: str) -> tuple[FakeItem, list]:
+def _replying_item(text: str, body: str, rpcid: str = "SPrCad") -> tuple[FakeItem, list]:
     holder: list = []
 
     async def reply() -> None:
-        await emit_response(holder[0], body, rpcid="SPrCad")
+        await emit_response(holder[0], body, rpcid=rpcid)
 
     return FakeItem(text, on_click=reply), holder
 
@@ -102,8 +103,17 @@ async def test_migrated_upscale_4k_disabled_raises_unavailable() -> None:
         await _run(page, TargetResolution.RES_4K)
 
 
-async def test_migrated_upscale_missing_menu_item_raises_drift() -> None:
+async def test_migrated_upscale_scale_flow_does_not_list_is_unavailable() -> None:
     page = fake_page([FakeItem("1K"), FakeItem("2K"), FakeItem("14K")])
+
+    with pytest.raises(UpscaleUnavailableError, match="Flow does not offer 4K") as exc_info:
+        await _run(page, TargetResolution.RES_4K)
+    assert "lists 1K, 2K, 14K" in exc_info.value.detail
+    assert "gflow can export: 2K." in exc_info.value.remediation_hint
+
+
+async def test_migrated_upscale_menu_without_any_scale_token_raises_drift() -> None:
+    page = fake_page([FakeItem("Original size"), FakeItem("Enhanced")])
 
     with pytest.raises(UiSelectorDriftError, match="menu item for 4K was not found"):
         await _run(page, TargetResolution.RES_4K)
@@ -112,8 +122,9 @@ async def test_migrated_upscale_missing_menu_item_raises_drift() -> None:
 async def test_migrated_upscale_menu_never_opens_raises_drift() -> None:
     page = fake_page([])
 
-    with pytest.raises(UiSelectorDriftError, match="download menu did not open"):
+    with pytest.raises(UiSelectorDriftError, match="download menu did not open") as exc_info:
         await _run(page)
+    assert exc_info.value.charged == "no"  # #1320: before the billed menu click
 
 
 async def test_migrated_upscale_missing_tile_raises_drift() -> None:
@@ -146,8 +157,48 @@ async def test_migrated_upscale_rpc_error_raises_wireformat() -> None:
     page = fake_page([item_2k])
     holder.append(page)
 
-    with pytest.raises(WireFormatError, match="SPrCad RPC refused"):
+    with pytest.raises(WireFormatError, match="SPrCad RPC refused") as exc_info:
         await _run(page)
+    err = exc_info.value
+    assert (err.charged, err.next_action) == ("no", "retry")  # 2K spends no credits
+    assert "spends no credits" in err.remediation_hint
+
+
+@pytest.mark.parametrize(
+    ("resolution", "label", "charged", "next_action"),
+    [
+        (TargetResolution.RES_2K, "2K", "no", "wait"),
+        (TargetResolution.RES_4K, "4K", "maybe", "reconcile"),
+    ],
+)
+# The menu click sends SPrCad or, since 2026-12-12, LcEY2c (#559).
+@pytest.mark.parametrize("rpcid", ["SPrCad", "LcEY2c"])
+async def test_migrated_upscale_unusual_activity_raises_waf_rejection(
+    rpcid: str, resolution: TargetResolution, label: str, charged: str, next_action: str
+) -> None:
+    reasons = ["PUBLIC_ERROR_UNUSUAL_ACTIVITY"]
+    status = [7, None, [["type.googleapis.com/google.rpc.ErrorInfo", reasons]]]
+    body = ")]}'\n\n1234\n" + json.dumps([["wrb.fr", rpcid, None, None, None, status]])
+    item, holder = _replying_item(label, body, rpcid)
+    page = fake_page([item])
+    holder.append(page)
+
+    with pytest.raises(WafRejectionError, match="PUBLIC_ERROR_UNUSUAL_ACTIVITY") as exc_info:
+        await _run(page, resolution=resolution)
+    err = exc_info.value
+    assert err.route == f"batchexecute:{rpcid}"
+    assert (err.charged, err.next_action) == (charged, next_action)
+
+
+async def test_migrated_upscale_lcey2c_record_leaves_the_image_to_the_blob() -> None:
+    """A successful ``LcEY2c`` reply is a media record, not the image."""
+    record = json.dumps([["342fc037", "9936110a"]])
+    body = ")]}'\n\n99\n" + json.dumps([["wrb.fr", "LcEY2c", record]])
+    item, holder = _replying_item("2K", body, "LcEY2c")
+    page = fake_page([item], captured_b64=_PNG_B64)
+    holder.append(page)
+
+    assert await _run(page) == _PNG_BYTES
 
 
 async def test_migrated_upscale_non_image_payload_raises_wireformat() -> None:
@@ -205,3 +256,61 @@ async def test_migrated_upscale_readable_refusal_wins_over_a_captured_blob() -> 
 
     with pytest.raises(WireFormatError, match="SPrCad RPC refused"):
         await _run(page)
+
+
+async def test_migrated_upscale_closes_the_promo_over_the_menu() -> None:
+    """The image menu gets the same promo handler as the video menu, kept for the page (#1641)."""
+    from gflow_cli.api.transports._mc_common import PROMO_DIALOG_CLOSE
+
+    page = fake_page([FakeItem("2K")])
+
+    with pytest.raises(TransportTimeoutError):
+        await _run(page, timeout_s=0.01)
+
+    page.locator.assert_any_call(PROMO_DIALOG_CLOSE)
+    page.add_locator_handler.assert_awaited_once()
+    page.remove_locator_handler.assert_not_awaited()  # #1641: kept for the page's life
+
+
+# --- a timeout or wrong bytes after the click, per scale (#1571) ----------------------
+
+
+@pytest.mark.parametrize(
+    ("resolution", "label", "charged", "next_action"),
+    [
+        (TargetResolution.RES_2K, "2K", "no", "retry"),
+        (TargetResolution.RES_4K, "4K", "maybe", "reconcile"),
+    ],
+)
+async def test_image_upscale_timeout_outcome_follows_the_scale(
+    resolution: TargetResolution, label: str, charged: str, next_action: str
+) -> None:
+    page = fake_page([FakeItem(label)])
+
+    with pytest.raises(TransportTimeoutError) as exc_info:
+        await _run(page, resolution=resolution, timeout_s=0.01)
+    err = exc_info.value
+    assert (err.charged, err.resolved_next_action()) == (charged, next_action)
+    from gflow_cli.errors import is_retryable
+
+    assert is_retryable(err) is (next_action == "retry")
+
+
+async def test_image_upscale_wrong_bytes_at_2k_is_a_free_retry() -> None:
+    bogus = base64.b64encode(b"\xff\xd8\x00not-a-jpeg").decode("ascii")
+    item_2k, holder = _replying_item("2K", _make_sprcad_body(bogus))
+    page = fake_page([item_2k])
+    holder.append(page)
+
+    with pytest.raises(WireFormatError) as exc_info:
+        await _run(page)
+    assert (exc_info.value.charged, exc_info.value.resolved_next_action()) == ("no", "retry")
+
+
+async def test_an_unresponsive_image_download_button_is_drift_not_an_unexpected_error() -> None:
+    """#1868, the shared helper: the detail view's download button will not take the click."""
+    page = fake_page([FakeItem("2K")], download_clickable=False)
+
+    with pytest.raises(UiSelectorDriftError, match="download button .* did not respond") as exc:
+        await _run(page)
+    assert exc.value.charged == "no"

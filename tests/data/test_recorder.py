@@ -92,6 +92,77 @@ def test_record_generated_images_persists_generation_metadata(tmp_path: Path) ->
         assert "display_name" not in json.loads(asset_row["metadata_json"])
 
 
+def test_record_generated_images_persists_transport_when_present(tmp_path: Path) -> None:
+    saved = tmp_path / "image.png"
+    saved.write_bytes(b"image-bytes")
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+        project = ProjectInfo(project_id="flow-project-1", title="gflow-cli t2i")
+        image = GeneratedImage(
+            media_name="media-generated-direct",
+            workflow_id="workflow-generated-1",
+            seed=123,
+            prompt="prompt text",
+            model_name_type="NARWHAL",
+            aspect_ratio="IMAGE_ASPECT_RATIO_PORTRAIT",
+            fife_url="https://flow-content.google/path?Signature=abc",
+            dimensions=(1024, 1792),
+            transport="direct_http",
+        )
+        req = GenerateImageRequest(
+            prompt="prompt text",
+            aspect=Aspect.PORTRAIT,
+            model=Model.NARWHAL,
+        )
+        recorder.record_generated_images(
+            profile_name="default",
+            profile_dir=tmp_path / "profile_default",
+            project=project,
+            request=req,
+            images=[image],
+            saved_paths=[saved],
+            input_media_ids=[],
+            operation_kind="t2i",
+        )
+        asset_row = store.conn.execute(
+            "SELECT metadata_json FROM assets WHERE flow_media_id='media-generated-direct'"
+        ).fetchone()
+        assert asset_row is not None
+        metadata = json.loads(asset_row["metadata_json"])
+        assert metadata.get("transport") == "direct_http"
+
+
+def test_record_generated_images_omits_transport_when_none(tmp_path: Path) -> None:
+    saved = tmp_path / "image.png"
+    saved.write_bytes(b"image-bytes")
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+        project = ProjectInfo(project_id="flow-project-1", title="gflow-cli t2i")
+        image = _generated_image()
+        assert image.transport is None
+        req = GenerateImageRequest(
+            prompt="prompt text",
+            aspect=Aspect.PORTRAIT,
+            model=Model.NARWHAL,
+        )
+        recorder.record_generated_images(
+            profile_name="default",
+            profile_dir=tmp_path / "profile_default",
+            project=project,
+            request=req,
+            images=[image],
+            saved_paths=[saved],
+            input_media_ids=[],
+            operation_kind="t2i",
+        )
+        asset_row = store.conn.execute(
+            f"SELECT metadata_json FROM assets WHERE flow_media_id='{image.media_name}'"
+        ).fetchone()
+        assert asset_row is not None
+        metadata = json.loads(asset_row["metadata_json"])
+        assert "transport" not in metadata
+
+
 def _generated_image() -> GeneratedImage:
     return GeneratedImage(
         media_name="media-generated-1",
@@ -105,6 +176,88 @@ def _generated_image() -> GeneratedImage:
         media_generation_id="generation-1",
         display_name="Flow searchable caption",
     )
+
+
+_PATH_KEYS = {"transport", "route", "visibility", "retried"}
+
+
+def test_direct_submit_recorded_like_ui_plus_route_visibility_retried(tmp_path: Path) -> None:
+    """Row 28: a direct submit writes the rows a UI submit writes, plus the path it took;
+    prompt redaction still applies."""
+    from dataclasses import replace
+
+    saved = tmp_path / "image.png"
+    saved.write_bytes(b"image-bytes")
+    req = GenerateImageRequest(prompt="prompt text", aspect=Aspect.PORTRAIT, model=Model.NARWHAL)
+    ui_image = _generated_image()
+    direct_image = replace(
+        ui_image,
+        media_name="media-direct-1",
+        transport="direct_http",
+        visibility="headless",
+        retried=True,
+    )
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        recorder = OperationRecorder(DataRepository(store), prompt_mode="redacted")
+        project = ProjectInfo(project_id="flow-project-1", title="gflow-cli t2i")
+        for image in (ui_image, direct_image):
+            recorder.record_generated_images(
+                profile_name="default",
+                profile_dir=tmp_path / "profile_default",
+                project=project,
+                request=req,
+                images=[image],
+                saved_paths=[saved],
+                input_media_ids=[],
+                operation_kind="t2i",
+            )
+        ops = store.conn.execute(
+            "SELECT command, mode, status, prompt, prompt_hash, prompt_redacted, model "
+            "FROM operations ORDER BY rowid"
+        ).fetchall()
+        assert len(ops) == 2
+        assert dict(ops[0]) == dict(ops[1])
+        assert ops[1]["prompt"] is None
+        assert ops[1]["prompt_redacted"] == 1
+
+        def meta(media: str) -> dict[str, object]:
+            row = store.conn.execute(
+                "SELECT metadata_json FROM assets WHERE flow_media_id = ?", (media,)
+            ).fetchone()
+            return json.loads(row["metadata_json"])
+
+        ui_meta, direct_meta = meta(ui_image.media_name), meta("media-direct-1")
+        assert set(direct_meta) == set(ui_meta) | _PATH_KEYS
+        assert {k: direct_meta[k] for k in _PATH_KEYS} == {
+            "transport": "direct_http",
+            "route": "direct",
+            "visibility": "headless",
+            "retried": True,
+        }
+        assert "prompt text" not in json.dumps(direct_meta)
+
+        recorder.record_completed_video(
+            profile_name="default",
+            _profile_dir=tmp_path / "profile_default",
+            request=GenerateVideoRequest(prompt="video prompt", mode=Mode.T2V),
+            result=VideoResult(
+                status=VideoStatus(
+                    media_id="media-video-direct", status="MEDIA_GENERATION_STATUS_SUCCESSFUL"
+                ),
+                local_path=None,
+                project_id="flow-project-1",
+                transport="direct_http",
+                visibility="headless",
+                retried=False,
+            ),
+        )
+        video_meta = meta("media-video-direct")
+        assert {k: video_meta[k] for k in _PATH_KEYS} == {
+            "transport": "direct_http",
+            "route": "direct",
+            "visibility": "headless",
+            "retried": False,
+        }
 
 
 def test_record_generated_images_persists_original_and_expanded_prompt(tmp_path: Path) -> None:
@@ -258,6 +411,124 @@ def test_record_started_video_persists_pending_media_and_operation(tmp_path: Pat
         ).fetchone()
         assert row["status"] == "started"
         assert row["flow_operation_id"] == "operation-video-1"
+
+
+def test_record_failed_delivery_error_settles_proven_completed_asset(tmp_path: Path) -> None:
+    from gflow_cli import paths
+    from gflow_cli.api.video import VideoResult, VideoStatus
+    from gflow_cli.data.models import OperationKind
+    from gflow_cli.errors import ConfigurationError
+
+    saved = tmp_path / "video.mp4"
+    saved.write_bytes(b"mp4")
+    directory = tmp_path / "out.mp4"
+    directory.mkdir()
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+        request = GenerateVideoRequest(
+            prompt="video prompt", mode=Mode.T2V, aspect=VideoAspect.PORTRAIT
+        )
+        recorder.record_started_video(
+            profile_name="default",
+            profile_dir=tmp_path / "profile_default",
+            request=request,
+            started=VideoStarted(media_id="media-delivery", project_id="flow-project"),
+        )
+        item = VideoResult(
+            status=VideoStatus(
+                media_id="media-delivery", status="MEDIA_GENERATION_STATUS_SUCCESSFUL"
+            ),
+            local_path=saved,
+        )
+        with pytest.raises(ConfigurationError) as raised:
+            paths.relocate_video(item, directory)
+        error = raised.value
+
+        recorder.record_failed_operation(
+            profile_name="default",
+            profile_dir=tmp_path / "profile_default",
+            command="video t2v",
+            mode=OperationKind.T2V,
+            request=request,
+            flow_project_id="flow-project",
+            flow_media_ids=["media-delivery"],
+            exc=error,
+        )
+
+        asset = recorder.repository.get_asset_by_flow_media_id("default", "media-delivery")
+        assert asset is not None
+        assert asset.status == "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+        operation = store.conn.execute("SELECT status FROM operations").fetchone()
+        assert operation["status"] == "failed"
+
+
+def test_record_failed_accepted_only_ids_leave_the_asset_pending(tmp_path: Path) -> None:
+    """Accepted is not completed (#1948): only a clip already on disk may be settled."""
+    from gflow_cli.data.models import OperationKind
+    from gflow_cli.errors import GFlowError
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+        request = GenerateVideoRequest(
+            prompt="video prompt", mode=Mode.T2V, aspect=VideoAspect.PORTRAIT
+        )
+        recorder.record_started_video(
+            profile_name="default",
+            profile_dir=tmp_path / "profile_default",
+            request=request,
+            started=VideoStarted(media_id="media-accepted", project_id="flow-project"),
+        )
+        error = GFlowError(detail="accepted, then collection failed", charged="maybe")
+        error.completed_media_ids = ["media-accepted"]
+
+        recorder.record_failed_operation(
+            profile_name="default",
+            profile_dir=tmp_path / "profile_default",
+            command="video t2v",
+            mode=OperationKind.T2V,
+            request=request,
+            flow_project_id="flow-project",
+            flow_media_ids=["media-accepted"],
+            exc=error,
+        )
+
+        asset = recorder.repository.get_asset_by_flow_media_id("default", "media-accepted")
+        assert asset is not None
+        assert asset.status != "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+
+
+def test_record_completed_video_stores_empty_ids_as_null_on_a_new_asset(tmp_path: Path) -> None:
+    """No row from submit time: an empty project / workflow id is stored as NULL, not ""."""
+    saved = tmp_path / "video.mp4"
+    saved.write_bytes(b"video-bytes")
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        recorder = OperationRecorder(DataRepository(store), prompt_mode="store")
+        recorder.repository.upsert_profile("default", tmp_path / "profile_default")
+        request = GenerateVideoRequest(
+            prompt="video prompt", mode=Mode.T2V, aspect=VideoAspect.PORTRAIT
+        )
+        result = VideoResult(
+            status=VideoStatus(
+                media_id="media-video-empty-ids",
+                status="MEDIA_GENERATION_STATUS_SUCCESSFUL",
+            ),
+            local_path=saved,
+            project_id="",
+            workflow_id="",
+        )
+        recorder.record_completed_video(
+            profile_name="default",
+            _profile_dir=tmp_path / "profile_default",
+            request=request,
+            result=result,
+        )
+        row = store.conn.execute(
+            "SELECT flow_project_id, flow_workflow_id FROM assets WHERE flow_media_id = ?",
+            ("media-video-empty-ids",),
+        ).fetchone()
+        assert row["flow_project_id"] is None
+        assert row["flow_workflow_id"] is None
 
 
 def test_record_completed_video_updates_media_operation_and_file(tmp_path: Path) -> None:
@@ -574,11 +845,11 @@ def test_record_generated_images_without_entities_writes_no_entity_metadata(
         assert "entity_names" not in meta
 
 
-def test_record_generated_images_persists_entity_provenance_in_redacted_mode(
+def test_record_generated_images_keeps_entity_ids_but_not_names_in_redacted_mode(
     tmp_path: Path,
 ) -> None:
-    """Entity ids/names are Flow-side handles the user chose, not prompt text —
-    they stay readable in redacted mode, matching ``record_character_started``."""
+    """Entity ids are opaque Flow handles and stay; a name can come from the prompt
+    (``@Name``), so redacted mode does not store it (#1661)."""
     saved = tmp_path / "image.png"
     saved.write_bytes(b"image-bytes")
     with DataStore.open(tmp_path / "gflow.db") as store:
@@ -602,7 +873,7 @@ def test_record_generated_images_persists_entity_provenance_in_redacted_mode(
         )
         meta = _op_meta(store, "i2i")
         assert meta["entity_ids"] == ["entity-abc"]
-        assert meta["entity_names"] == ["Ana"]
+        assert "entity_names" not in meta
 
 
 def test_record_started_video_persists_entity_provenance(tmp_path: Path) -> None:
@@ -961,6 +1232,135 @@ def test_record_started_extend_persists_a_pending_video(tmp_path: Path) -> None:
     assert row[2] == "veo_3_1_extension_lite"
 
 
+_EXT_MEDIA = "a69e0c3b-47a2-4751-81e9-c8d923832aa0"
+_EXT_PROJECT = "5dffb6db-83dc-43a2-bed9-613b0661a35b"
+
+
+def _catalog_with_source(store: DataStore, tmp_path: Path) -> DataRepository:
+    """A catalog holding one finished source clip (workflow ``src-wf``)."""
+    from gflow_cli.data.models import AssetKind, AssetRecord, ProjectRecord
+
+    repo = DataRepository(store)
+    repo.upsert_profile("p", tmp_path)
+    repo.upsert_project(
+        ProjectRecord(
+            id="pr", profile_name="p", flow_project_id=_EXT_PROJECT, title="t", source="generated"
+        )
+    )
+    repo.upsert_asset(
+        AssetRecord(
+            id="src",
+            profile_name="p",
+            flow_project_id=_EXT_PROJECT,
+            flow_media_id=_EXT_MEDIA,
+            flow_workflow_id="src-wf",
+            flow_media_generation_id=None,
+            kind=AssetKind.VIDEO,
+            status="MEDIA_GENERATION_STATUS_SUCCESSFUL",
+            model="veo_3_1_lite",
+            aspect_ratio="portrait",
+            width=None,
+            height=None,
+            duration_seconds=8.0,
+            seed=None,
+            metadata_json={"display_name": "cup"},
+        )
+    )
+    return repo
+
+
+def _start_extend(repo: DataRepository, tmp_path: Path, *, media: str, source: str) -> None:
+    from gflow_cli.api.video_extend import ExtendStarted
+
+    OperationRecorder(repo, prompt_mode="store").record_started_extend(
+        profile_name="p",
+        profile_dir=tmp_path,
+        project_id=_EXT_PROJECT,
+        aspect="9:16",
+        source_media_id=source,
+        # A workflow id other than the source's: _started_handler refuses an equal one.
+        started=ExtendStarted(media_id=media, workflow_id="new-wf", model_key="omni_extend_4s"),
+    )
+
+
+def _asset_rows(store: DataStore) -> list[tuple[object, ...]]:
+    return store.conn.execute(
+        "SELECT id, status, model, metadata_json, duration_seconds, flow_workflow_id FROM assets"
+    ).fetchall()
+
+
+def test_an_in_place_extend_writes_nothing_at_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1184: an extend that grows the SOURCE id in place may still fail or time out, so
+    the submit-time hook must leave the clip's row as it was. It needs no catalog read to
+    decide that, so a broken catalog cannot abort a run Flow already billed."""
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = _catalog_with_source(store, tmp_path)
+        before = _asset_rows(store)
+
+        def _broken(*_a: object, **_k: object) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(repo, "get_asset_by_flow_media_id", _broken)
+        _start_extend(repo, tmp_path, media=_EXT_MEDIA, source=_EXT_MEDIA)
+        assert _asset_rows(store) == before
+
+
+def test_an_in_place_extend_of_an_uncatalogued_clip_leaves_no_row(tmp_path: Path) -> None:
+    """A source made in Flow's UI or on another machine is not in the catalog. Its in-place
+    extend must not leave a ``pending`` row for the source id that nothing ever settles."""
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = DataRepository(store)
+        _start_extend(repo, tmp_path, media=_EXT_MEDIA, source=_EXT_MEDIA)
+        OperationRecorder(repo, prompt_mode="store").record_extended_in_place(
+            profile_name="p", media_id=_EXT_MEDIA, workflow_id="new-wf", model_key="k"
+        )
+        assert _asset_rows(store) == []
+
+
+def test_a_recorded_id_that_is_not_the_source_still_fails_loudly(tmp_path: Path) -> None:
+    """Only the SOURCE id grows in place. Any other already-recorded id is a collision the
+    caller surfaces as ``extend_record_failed``; it must never rewrite that other row."""
+    from gflow_cli.errors import DataIntegrityError
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = _catalog_with_source(store, tmp_path)
+        before = _asset_rows(store)
+        with pytest.raises(DataIntegrityError):
+            _start_extend(repo, tmp_path, media=_EXT_MEDIA, source="some-other-source")
+        assert _asset_rows(store) == before
+
+
+def test_an_in_place_extend_notes_the_source_row_after_success(tmp_path: Path) -> None:
+    """After Flow reports success the row carries the billed generation's workflow id and
+    when it grew; its id, status, model and source workflow stay the clip's own."""
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = _catalog_with_source(store, tmp_path)
+        OperationRecorder(repo, prompt_mode="store").record_extended_in_place(
+            profile_name="p",
+            media_id=_EXT_MEDIA,
+            workflow_id="new-wf",
+            model_key="macaron_cookie_extend_4s",
+        )
+        rows = _asset_rows(store)
+    assert len(rows) == 1
+    row_id, status, model, meta_text, duration, workflow = rows[0]
+    assert (row_id, status, model, workflow) == (
+        "src",
+        "MEDIA_GENERATION_STATUS_SUCCESSFUL",
+        "veo_3_1_lite",
+        "src-wf",
+    )
+    assert duration is None  # the clip grew, so the stored 8 s is no longer true
+    meta = json.loads(str(meta_text))
+    assert meta["display_name"] == "cup"
+    assert meta["extended_by"] == "macaron_cookie_extend_4s"
+    assert meta["extend_workflow_id"] == "new-wf"
+    assert meta["extended_at"]
+    assert "extend_unit_cost" not in meta  # flow.google.com reports no price
+
+
 def test_record_started_extend_does_not_persist_the_prompt(tmp_path: Path) -> None:
     """A user who set history_prompts=redacted asked for prompts NOT to be
     stored. Asset metadata is not where prompts live on any other path either —
@@ -1127,3 +1527,273 @@ def test_a_video_into_an_existing_project_keeps_its_title(tmp_path: Path) -> Non
         project = repo.get_project("default", "flow-project-1")
         assert project is not None
         assert (project.title, project.source) == ("my-project", "gflow-cli")
+
+
+def test_an_in_place_extend_marks_stale_local_copy_and_records_new_download(tmp_path: Path) -> None:
+    """#1299: an in-place extend must not leave the pre-extend download's local_files
+    row (old bytes and sha256) as the verified local copy; after the extend, the stale copy
+    must be marked (sha256 cleared) so verified_local_path does not return it, and the new
+    download must be recorded and returned."""
+    import hashlib
+
+    from gflow_cli.data.models import LocalFileRecord
+    from gflow_cli.data.repository import verified_local_path
+
+    pre_file = tmp_path / "pre_extend.mp4"
+    pre_file.write_bytes(b"original-7s-video")
+    new_file = tmp_path / "post_extend.mp4"
+    new_file.write_bytes(b"grown-11s-extended-video")
+    real_old_sha = hashlib.sha256(b"original-7s-video").hexdigest()
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = _catalog_with_source(store, tmp_path)
+        repo.upsert_local_file(
+            LocalFileRecord(
+                id="lf-old",
+                profile_name="p",
+                asset_id="src",
+                path=pre_file,
+                media_type="video/mp4",
+                bytes=len(b"original-7s-video"),
+                sha256=real_old_sha,
+            )
+        )
+        asset_before = repo.get_asset_by_flow_media_id("p", _EXT_MEDIA)
+        assert asset_before is not None
+        assert verified_local_path(asset_before.local_files[0]) == pre_file.resolve()
+
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        recorder.record_extended_in_place(
+            profile_name="p",
+            media_id=_EXT_MEDIA,
+            workflow_id="new-wf",
+            model_key="macaron_cookie_extend_4s",
+            local_path=new_file,
+        )
+
+        asset_after = repo.get_asset_by_flow_media_id("p", _EXT_MEDIA)
+        assert asset_after is not None
+
+        # The pre-extend copy is kept in the catalog, sha256 intact, but superseded...
+        stale = store.conn.execute(
+            "SELECT sha256, superseded_at FROM local_files WHERE path = ?",
+            (str(pre_file.resolve()),),
+        ).fetchone()
+        assert stale["sha256"] == real_old_sha
+        assert stale["superseded_at"] is not None
+        # ...so the lookup no longer lists it as a live file.
+        assert pre_file.resolve() not in [f.path for f in asset_after.local_files]
+
+        new_copy = next(f for f in asset_after.local_files if f.path == new_file.resolve())
+        assert new_copy.sha256 is not None
+        assert verified_local_path(new_copy) == new_file.resolve()
+
+        verified_paths = [
+            p for f in asset_after.local_files if (p := verified_local_path(f)) is not None
+        ]
+        assert verified_paths == [new_file.resolve()]
+
+
+def test_record_completed_video_leaves_started_extend_completed_with_local_file(
+    tmp_path: Path,
+) -> None:
+    """#1299 Item 1: a successful Veo-key extend returning a new media id must leave its
+    catalog row completed (MEDIA_GENERATION_STATUS_SUCCESSFUL) rather than pending, and
+    record the downloaded file in local_files."""
+    from gflow_cli.api.video_extend import ExtendStarted
+    from gflow_cli.data.repository import verified_local_path
+
+    out_file = tmp_path / "extended_seg.mp4"
+    out_file.write_bytes(b"new-extension-segment")
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = DataRepository(store)
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        recorder.record_started_extend(
+            profile_name="p",
+            profile_dir=tmp_path,
+            project_id=_EXT_PROJECT,
+            aspect="16:9",
+            started=ExtendStarted(
+                media_id="new-ext-media-1",
+                workflow_id="wf-ext-1",
+                model_key="veo_3_1_extension_lite",
+                unit_cost=10,
+            ),
+        )
+
+        row_pending = store.conn.execute(
+            "SELECT status FROM assets WHERE flow_media_id='new-ext-media-1'"
+        ).fetchone()
+        assert row_pending is not None
+        assert row_pending[0] == "pending"
+        asset_pending = repo.get_asset_by_flow_media_id("p", "new-ext-media-1")
+        assert asset_pending is not None
+        assert len(asset_pending.local_files) == 0
+
+        recorder.record_completed_video(
+            profile_name="p",
+            _profile_dir=tmp_path,
+            result=VideoResult(
+                status=VideoStatus(
+                    media_id="new-ext-media-1",
+                    status="MEDIA_GENERATION_STATUS_SUCCESSFUL",
+                ),
+                local_path=out_file,
+                project_id=_EXT_PROJECT,
+                workflow_id="wf-ext-1",
+            ),
+        )
+
+        row_done = store.conn.execute(
+            "SELECT status, model FROM assets WHERE flow_media_id='new-ext-media-1'"
+        ).fetchone()
+        assert row_done is not None
+        assert row_done[0] == "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+        assert row_done[1] == "veo_3_1_extension_lite"
+        asset_done = repo.get_asset_by_flow_media_id("p", "new-ext-media-1")
+        assert asset_done is not None
+        assert asset_done.metadata_json == {"unit_cost": 10}
+        assert len(asset_done.local_files) == 1
+        assert verified_local_path(asset_done.local_files[0]) == out_file.resolve()
+
+
+def test_record_extended_in_place_with_cloud_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1299 Item 1: an in-place extend saved to cloud storage must record its cloud provider
+    and cloud URI in local_files rather than treating it as a local file with path 'gs://...'."""
+    from gflow_cli.storage import CloudStorageInfo
+
+    cloud_target = tmp_path / "gs_bucket_clip.mp4"
+    cloud_info = CloudStorageInfo(provider="gcs", uri="gs://my-bucket/extended.mp4")
+
+    monkeypatch.setattr(
+        "gflow_cli.storage.cloud_info_from_path",
+        lambda p: cloud_info if p == cloud_target else None,
+    )
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = _catalog_with_source(store, tmp_path)
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        recorder.record_extended_in_place(
+            profile_name="p",
+            media_id=_EXT_MEDIA,
+            workflow_id="new-wf",
+            model_key="macaron_cookie_extend_4s",
+            local_path=cloud_target,
+        )
+        row = store.conn.execute(
+            "SELECT storage_provider, cloud_uri, path FROM local_files WHERE asset_id='src'"
+        ).fetchone()
+        assert row is not None
+        assert row["storage_provider"] == "gcs"
+        assert row["cloud_uri"] == "gs://my-bucket/extended.mp4"
+
+
+def test_in_place_extend_keeps_doctor_clean_and_supersedes_stale_copy(tmp_path: Path) -> None:
+    """#1299 Item 2 & 7: in-place extend must mark stale copies without NULLing sha256 so doctor
+    reports no sha256_null finding, and verified_local_path returns only the new file."""
+    import hashlib
+
+    from gflow_cli.data.models import LocalFileRecord
+    from gflow_cli.data.repository import verified_local_path
+    from gflow_cli.services.doctor import _check_sha256_null
+
+    pre_file = tmp_path / "pre.mp4"
+    pre_file.write_bytes(b"initial-segment")
+    pre_sha = hashlib.sha256(b"initial-segment").hexdigest()
+
+    new_file = tmp_path / "grown.mp4"
+    new_file.write_bytes(b"grown-segment-data")
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = _catalog_with_source(store, tmp_path)
+        repo.upsert_local_file(
+            LocalFileRecord(
+                id="lf-old",
+                profile_name="p",
+                asset_id="src",
+                path=pre_file,
+                media_type="video/mp4",
+                bytes=len(b"initial-segment"),
+                sha256=pre_sha,
+            )
+        )
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        recorder.record_extended_in_place(
+            profile_name="p",
+            media_id=_EXT_MEDIA,
+            workflow_id="new-wf",
+            model_key="macaron_cookie_extend_4s",
+            local_path=new_file,
+        )
+
+        findings = _check_sha256_null(store.conn)
+        assert findings == [], f"doctor flagged: {findings}"
+
+        # The stale row stays in the catalog, sha256 intact, marked superseded...
+        stale = store.conn.execute(
+            "SELECT sha256, superseded_at FROM local_files WHERE id = 'lf-old'"
+        ).fetchone()
+        assert stale["sha256"] == pre_sha
+        assert stale["superseded_at"] is not None
+
+        # ...but no lookup reader sees it: `gflow data media`, MCP task results and the
+        # resolvers all read AssetLookup.local_files, so the current file is the only copy.
+        asset = repo.get_asset_by_flow_media_id("p", _EXT_MEDIA)
+        assert asset is not None
+        assert [f.path for f in asset.local_files] == [new_file.resolve()]
+        assert verified_local_path(asset.local_files[0]) == new_file.resolve()
+
+
+def test_a_separate_clip_extend_records_its_run_path(tmp_path: Path) -> None:
+    """#1554: the new clip's row exists from submit (pending), so completion takes the
+    status-only branch; it must still record the browser the run used, which MCP reports."""
+    from gflow_cli.api.transports.batchexecute import GenerationRecord
+    from gflow_cli.api.transports.migrated_extend import ExtendOutcome
+    from gflow_cli.api.video_extend import ExtendStarted
+
+    new = "37930141-ee54-4fe2-9f60-9eb959ca11ff"
+    out = tmp_path / "x.mp4"
+    out.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        recorder = OperationRecorder(_catalog_with_source(store, tmp_path), prompt_mode="store")
+        recorder.record_started_extend(
+            profile_name="p",
+            profile_dir=tmp_path,
+            project_id=_EXT_PROJECT,
+            aspect="16:9",
+            started=ExtendStarted(
+                media_id=new, workflow_id="new-wf", model_key="veo_3_1_extension_lite", unit_cost=10
+            ),
+        )
+        record = GenerationRecord(
+            workflow_id="new-wf",
+            project_id=_EXT_PROJECT,
+            media_id=new,
+            status=3,
+            video_url=None,
+            poster_url=None,
+            size_bytes=None,
+        )
+        recorder.record_migrated_extend(
+            out,
+            profile_name="p",
+            profile_dir=tmp_path,
+            media_id=_EXT_MEDIA,
+            project_id=_EXT_PROJECT,
+            outcome=ExtendOutcome(
+                record=record,
+                video=None,
+                model_key="veo_3_1_extension_lite",
+                aspect="16:9",
+                scene_id=None,
+            ),
+            visibility="headless",
+        )
+        raw = store.conn.execute(
+            "SELECT metadata_json FROM assets WHERE flow_media_id = ?", (new,)
+        ).fetchone()[0]
+    meta = json.loads(str(raw))
+    assert (meta["route"], meta["visibility"], meta["retried"]) == ("ui", "headless", False)

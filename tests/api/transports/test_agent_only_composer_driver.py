@@ -103,7 +103,8 @@ function videoTile(n) {
   setTimeout(() => { t.innerHTML = '<flow-pending-tile><div class="loading-percentage">40%</div></flow-pending-tile>'; }, S.delay);
   if (S.posterOnly) return;
   setTimeout(() => {
-    opt.querySelector('img').src = cdn('image', n);
+    // #1354 (reported 2026-11-19): the chat option's poster is opaque `/asb/` too.
+    opt.querySelector('img').src = S.optionAsb ? `https://flow.google.com/asb/opaque-opt-${n}` : cdn('image', n);
     if (S.readyMedia === 'asb') {
       const asb = `https://flow.google.com/asb/opaque-${n}`;
       t.innerHTML = `<img class="thumbnail" src="${asb}">`;
@@ -131,7 +132,7 @@ function gate(quoted) {
     window.log.approvedTitles.push(title.textContent);
     answer();
     window.log.approvals++;
-    if (window.log.approvals < S.gates) setTimeout(gate, S.delay); else produce();
+    if (window.log.approvals < S.gates) setTimeout(gate, 0); else produce();
   };
   rows[2].onclick = () => { answer(); window.log.rejections++; };
   document.getElementById('chat').appendChild(m);
@@ -230,8 +231,10 @@ if (S.prePending) {
 @pytest.fixture(autouse=True)
 def _fast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(aoc, "POLL_S", 0.05)
+    monkeypatch.setattr(aoc, "CHAT_POLL_S", 0.05)
     monkeypatch.setattr(aoc, "IDLE_S", 0.8)
     monkeypatch.setattr(aoc, "GATE_SETTLE_S", 2.0)
+    monkeypatch.setattr(aoc, "LISTING_RETRY_S", 1.2)
 
 
 async def _load(page: Page, **scenario: Any) -> None:
@@ -525,9 +528,10 @@ async def test_two_clips_queued_for_one_is_a_typed_failure(page: Page) -> None:
 async def test_a_clip_already_pending_refuses_before_submitting(page: Page) -> None:
     """Review: after a timed-out run the old clip could finish during ours and be returned."""
     await _load(page, kind="video", prePending=True)
-    with pytest.raises(FlowAgentUiError, match="still generating"):
+    with pytest.raises(FlowAgentUiError, match="still generating") as info:
         await aoc.AgentOnlyComposer().generate(page, "x", kind="video", count=1, budget_s=10)
     assert (await _log(page))["submitted"] is None
+    assert info.value.charged == "no"  # #1320
 
 
 @pytest.mark.asyncio
@@ -547,6 +551,246 @@ async def test_a_finished_tile_whose_video_never_mounts_keeps_polling(page: Page
     await _load(page, kind="video", readyMedia="asb", noHoverVideo=True)
     with pytest.raises(TransportTimeoutError):
         await aoc.AgentOnlyComposer().generate(page, "x", kind="video", count=1, budget_s=2)
+
+
+# --- #1354: every clip URL is opaque /asb/, so the project listing names the clip ------------
+
+NEW_CLIP = "aaaaaaaa-0000-4000-8000-000000000100"
+OLD_CLIP = "bbbbbbbb-0000-4000-8000-000000000001"
+
+
+def _listed(token: str, media: str, *, created: float, status: int = 3) -> list[Any]:
+    """A `Zzl0ze` generation record, reduced to the slots the lookup reads."""
+    details: list[Any] = [None] * 11
+    details[0] = [int(created)]
+    details[8] = [status]
+    details[10] = f"https://lh3.googleusercontent.com/asb/{token}=s512"
+    return [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        media,
+        None,
+        None,
+        details,
+    ]
+
+
+def _listing(*records: list[Any], answers: bool = True) -> Any:
+    calls: list[float] = []
+
+    async def read(budget_s: float) -> Any:
+        assert 1.0 <= budget_s <= aoc.LISTING_READ_BUDGET_S
+        calls.append(time.monotonic())
+        return [None, [list(records)]] if answers else None
+
+    read.calls = calls  # type: ignore[attr-defined]
+    return read
+
+
+@pytest.mark.asyncio
+async def test_an_all_asb_clip_is_named_by_its_listing_record_1354(page: Page) -> None:
+    """Reported 2026-11-19: tile, hover player and chat option all `/asb/`, no media id
+    anywhere; the run timed out on a clip Flow had billed and finished."""
+    await _load(page, kind="video", readyMedia="asb", optionAsb=True)
+    read = _listing(
+        _listed("opaque-old", OLD_CLIP, created=time.time() - 3600),
+        _listed("opaque-100", NEW_CLIP, created=time.time()),
+    )
+    from structlog.testing import capture_logs
+
+    seen: list[str] = []
+    with capture_logs() as logs:
+        (media,) = await aoc.AgentOnlyComposer().generate(
+            page,
+            "x",
+            kind="video",
+            count=1,
+            budget_s=10,
+            on_first_media=seen.append,
+            read_listing=read,
+        )
+    assert "migrated.agent_only.video_named_by_listing" in [e["event"] for e in logs]
+    assert media.uuid == NEW_CLIP
+    assert media.src == "https://flow.google.com/asb/opaque-100"
+    assert seen == [NEW_CLIP]
+
+
+@pytest.mark.asyncio
+async def test_a_listing_record_older_than_the_submit_is_not_this_run_1354(page: Page) -> None:
+    """An idle agent that only re-renders the OLD tile to `/asb/` must not hand it back."""
+    await _load(page, kind="video", readyMedia="asb", optionAsb=True)
+    read = _listing(_listed("opaque-100", OLD_CLIP, created=time.time() - 3600))
+    with pytest.raises(TransportTimeoutError) as exc_info:
+        await aoc.AgentOnlyComposer().generate(
+            page, "x", kind="video", count=1, budget_s=2, read_listing=read
+        )
+    # The exit 9 says where the run stopped, not only that it did.
+    detail = str(exc_info.value.detail)
+    assert f"the listed record {OLD_CLIP} is unfinished or not this run's" in detail
+    assert "pending seen: True" in detail
+    assert "listing reads: " in detail
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_or_unlisted_record_keeps_polling_1354(page: Page) -> None:
+    await _load(page, kind="video", readyMedia="asb", optionAsb=True)
+    running = _listing(_listed("opaque-100", NEW_CLIP, created=time.time(), status=2))
+    with pytest.raises(TransportTimeoutError):
+        await aoc.AgentOnlyComposer().generate(
+            page, "x", kind="video", count=1, budget_s=2, read_listing=running
+        )
+    # Re-read on a throttle, never once per poll: each read opens a tab.
+    assert 1 <= len(running.calls) <= 2  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_a_listing_that_does_not_answer_keeps_polling_1354(page: Page) -> None:
+    await _load(page, kind="video", readyMedia="asb", optionAsb=True)
+    silent = _listing(answers=False)
+    with pytest.raises(TransportTimeoutError):
+        await aoc.AgentOnlyComposer().generate(
+            page, "x", kind="video", count=1, budget_s=2, read_listing=silent
+        )
+    assert silent.calls  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_a_named_clip_is_not_looked_up_again_while_its_player_mounts_1354(
+    page: Page, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The listing named the clip but the hover `<video>` never mounted: one read, not one
+    per throttle window (each opens a tab)."""
+
+    async def not_mounted(*_: Any) -> str:
+        return ""  # fast, so several throttle windows pass within the budget
+
+    monkeypatch.setattr(aoc.AgentOnlyComposer, "_hover_video_src", not_mounted)
+    await _load(page, kind="video", readyMedia="asb", optionAsb=True)
+    read = _listing(_listed("opaque-100", NEW_CLIP, created=time.time()))
+    seen: list[str] = []
+    with pytest.raises(TransportTimeoutError):
+        await aoc.AgentOnlyComposer().generate(
+            page,
+            "x",
+            kind="video",
+            count=1,
+            budget_s=4,
+            on_first_media=seen.append,
+            read_listing=read,
+        )
+    assert len(read.calls) == 1  # type: ignore[attr-defined]
+    # The billed clip is reported early even though the run then timed out on its player.
+    assert seen == [NEW_CLIP]
+
+
+@pytest.mark.asyncio
+async def test_a_head_that_changes_during_the_listing_read_is_not_paired_with_it_1354(
+    page: Page,
+) -> None:
+    """The read takes seconds; a tile that became newest meanwhile must not be downloaded
+    under the id the listing gave for the tile before it."""
+    await _load(page, kind="video", readyMedia="asb", optionAsb=True)
+    record = _listed("opaque-100", NEW_CLIP, created=time.time())
+
+    async def read(budget_s: float) -> Any:
+        await page.evaluate(
+            """() => { const t = document.createElement('flow-video-tile');
+              t.innerHTML = '<img src="https://flow.google.com/asb/opaque-999">';
+              t.onmouseenter = () => { if (!t.querySelector('video'))
+                t.insertAdjacentHTML('beforeend', '<video src="https://flow.google.com/asb/opaque-999"></video>'); };
+              document.getElementById('grid').prepend(t); }"""
+        )
+        return [None, [[record]]]
+
+    with pytest.raises(TransportTimeoutError):
+        await aoc.AgentOnlyComposer().generate(
+            page, "x", kind="video", count=1, budget_s=3, read_listing=read
+        )
+
+
+def _run(**changes: Any) -> Any:
+    run = aoc._Run("video", 60, time.monotonic() + 60, 0, 1, time.time())  # pyright: ignore[reportPrivateUsage]
+    run.saw_pending = True
+    for key, value in changes.items():
+        setattr(run, key, value)
+    return run
+
+
+_HEAD = {"video": "", "img": "https://flow.google.com/asb/opaque-100=s512-rw"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"saw_pending": False},  # the head changed before this run's clip ever queued
+        {"seen_before": frozenset({"opaque-100"})},  # that tile was on the page before
+    ],
+    ids=["never-pending", "token-before-submit"],
+)
+async def test_the_listing_is_not_read_for_a_tile_that_cannot_be_this_run_1354(
+    changes: dict[str, Any],
+) -> None:
+    read = _listing(_listed("opaque-100", NEW_CLIP, created=time.time()))
+    got = await aoc.AgentOnlyComposer._listed_uuid(_HEAD, _run(**changes), read)  # pyright: ignore[reportPrivateUsage]
+    assert got is None
+    assert read.calls == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_a_listed_clip_already_named_before_the_submit_is_not_this_run_1354() -> None:
+    """Clock-free guard: the record names a media id the page showed before the submit."""
+    read = _listing(_listed("opaque-100", OLD_CLIP, created=time.time()))
+    run = _run(seen_before=frozenset({OLD_CLIP}))
+    assert await aoc.AgentOnlyComposer._listed_uuid(_HEAD, run, read) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_a_record_with_no_creation_time_is_not_this_run_1354() -> None:
+    record = _listed("opaque-100", NEW_CLIP, created=0)
+    record[5][0] = None
+    run = _run()
+    assert await aoc.AgentOnlyComposer._listed_uuid(_HEAD, run, _listing(record)) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_without_a_listing_reader_an_all_asb_clip_still_times_out_1354(
+    page: Page,
+) -> None:
+    await _load(page, kind="video", readyMedia="asb", optionAsb=True)
+    with pytest.raises(TransportTimeoutError):
+        await aoc.AgentOnlyComposer().generate(page, "x", kind="video", count=1, budget_s=2)
+
+
+@pytest.mark.asyncio
+async def test_run_agent_video_reads_the_project_listing_for_an_all_asb_clip_1354(
+    page: Page, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gflow_cli.config import reset_settings
+
+    monkeypatch.setenv("GFLOW_CLI_AGENT_CONFIRM", "account")
+    reset_settings()
+    asked: list[str] = []
+
+    async def read_project_listing(_page: Any, project_id: str, *, budget_s: float) -> Any:
+        asked.append(project_id)
+        return [None, [[_listed("opaque-100", NEW_CLIP, created=time.time())]]]
+
+    monkeypatch.setattr(aoc, "read_project_listing", read_project_listing)
+    await _load(page, kind="video", readyMedia="asb", optionAsb=True)
+    seen: list[str] = []
+    result = await aoc.run_agent_video(
+        page,
+        video_api.GenerateVideoRequest(prompt="x"),
+        project_id="p1",
+        save=AsyncMock(),
+        poll_timeout_s=10,
+        download=False,
+        on_started=lambda s: seen.append(s.media_id),
+    )
+    assert asked and set(asked) == {"p1"}
+    assert seen == [NEW_CLIP]
+    assert result.status.media_id == NEW_CLIP
 
 
 # --- download: the finished tile's src, redirects only to Google video hosts ----------------
@@ -630,7 +874,7 @@ async def test_a_non_google_src_is_never_requested(tmp_path: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_defaults_are_applied_then_restored_and_confirm_is_kept(page: Page) -> None:
+async def test_defaults_and_confirm_are_restored_after_a_run(page: Page) -> None:
     await _load(page)
     composer = aoc.AgentOnlyComposer()
     snap = await composer.apply_defaults(
@@ -650,7 +894,7 @@ async def test_defaults_are_applied_then_restored_and_confirm_is_kept(page: Page
     assert applied["confirm"] == 1
     assert restored["groups"] == [0, 1, 0, 0]
     assert restored["models"]["video"] == "Omni 1.1 Flash"
-    assert restored["confirm"] == 1, "confirm is a standing choice, never restored"
+    assert restored["confirm"] == 0, "the account's original confirm choice is restored"
 
 
 @pytest.mark.asyncio
@@ -717,7 +961,7 @@ async def test_a_model_choice_that_does_not_take_is_drift_not_a_silent_old_model
 ) -> None:
     """Review: an unconfirmed menu click would generate, and bill, on the previous model."""
     await _load(page, **scenario)
-    with pytest.raises(UiSelectorDriftError, match="model"):
+    with pytest.raises(UiSelectorDriftError, match="model") as info:
         await aoc.AgentOnlyComposer().apply_defaults(
             page,
             section="video",
@@ -728,6 +972,7 @@ async def test_a_model_choice_that_does_not_take_is_drift_not_a_silent_old_model
         )
     assert (await _log(page))["saves"] == []
     assert await page.locator("flow-settings-view").count() == 0
+    assert info.value.charged == "no"  # #1320: settings are bound before any submit
 
 
 @pytest.mark.asyncio
@@ -811,6 +1056,45 @@ async def test_run_agent_video_reports_the_clip_early_and_returns_it(
     assert seen == ["p1:00000000-0000-4000-8000-000000000100"]
     assert result.status.media_id == "00000000-0000-4000-8000-000000000100"
     assert len((await _log(page))["saves"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["generate", "download"])
+async def test_untyped_error_after_first_media_names_the_clip_1761(
+    page: Page, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """#1761: once the clip appeared, an untyped failure names it, with no callback set."""
+    from gflow_cli.config import reset_settings
+
+    monkeypatch.setenv("GFLOW_CLI_AGENT_CONFIRM", "account")
+    reset_settings()
+    await _load(page, kind="video", optionEarly=True)
+    boom = RuntimeError("collection broke")
+    clip = "00000000-0000-4000-8000-000000000100"
+
+    async def failing_generate(_self: Any, *_a: Any, on_first_media: Any, **_k: Any) -> Any:
+        on_first_media(clip)
+        raise boom
+
+    async def failing_download(*_a: Any, **_k: Any) -> Any:
+        raise boom
+
+    if stage == "generate":
+        monkeypatch.setattr(aoc.AgentOnlyComposer, "generate", failing_generate)
+    else:
+        monkeypatch.setattr(aoc, "download_video", failing_download)
+    with pytest.raises(RuntimeError) as info:
+        await aoc.run_agent_video(
+            page,
+            video_api.GenerateVideoRequest(prompt="x"),
+            project_id="p1",
+            save=AsyncMock(),
+            poll_timeout_s=10,
+            download=True,
+            on_started=None,
+        )
+    assert info.value is boom
+    assert getattr(boom, "completed_media_ids", None) == [clip]
 
 
 @pytest.mark.asyncio
@@ -935,6 +1219,29 @@ async def test_unported_image_forms_are_refused(request_: Any) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("aspect", "token"),
+    [
+        (image_api.Aspect.PORTRAIT_FOUR_FIVE, "4:5"),
+        (image_api.Aspect.LANDSCAPE_TWENTY_ONE_NINE, "21:9"),
+    ],
+)
+async def test_dropdown_only_image_aspect_is_refused_pre_submit_on_agent_only(
+    aspect: image_api.Aspect, token: str
+) -> None:
+    from gflow_cli.errors import ConfigurationError
+
+    page = MagicMock()
+    request = image_api.GenerateImageRequest(prompt="x", aspect=aspect)
+    with pytest.raises(ConfigurationError, match=token) as ei:
+        await aoc.run_agent_images(page, request, project_id="p1")
+    assert ei.value.charged == "no"
+    assert ei.value.retryable is False
+    assert "16:9, 9:16, 1:1, 4:3, 3:4" in ei.value.detail
+    page.locator.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "changes",
     [
         {"mode": video_api.Mode.I2V, "start_image": MagicMock()},
@@ -979,8 +1286,10 @@ async def test_a_names_only_character_routed_to_the_agent_composer_is_refused(
     async def agent_only(*_: Any, **__: Any) -> str:
         return "agent_only"
 
+    from gflow_cli.api.transports import _mc_editor_gate
+
     monkeypatch.setattr(mc.MigratedComposer, "ensure_editor", agent_only)
-    monkeypatch.setattr(mc, "AGENT_ONLY_RELOAD_WAIT_S", 0)
+    monkeypatch.setattr(_mc_editor_gate, "AGENT_ONLY_RELOAD_WAIT_S", 0)
     page = MagicMock(url="https://flow.google.com/project/p1", reload=AsyncMock())
     with pytest.raises(FlowHostMigratedError, match="character"):
         await mc.run_images(
@@ -1016,7 +1325,9 @@ def _clicks_time_out() -> MagicMock:
     loc.last = loc.first = loc
     loc.locator.return_value = loc
     loc.nth.return_value = loc
+    loc.element_handle = AsyncMock(return_value=MagicMock(name="approved_gate_handle"))
     page.locator.return_value = loc
+    page.wait_for_function = AsyncMock()
     return page
 
 
@@ -1060,11 +1371,13 @@ async def test_an_approved_gate_that_never_turns_read_only_is_drift() -> None:
     loc = page.locator.return_value
     loc.click = AsyncMock()
     loc.nth.return_value = loc
-    loc.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("Timeout exceeded"))
+    page.wait_for_function = AsyncMock(side_effect=PlaywrightTimeoutError("Timeout exceeded"))
     with pytest.raises(UiSelectorDriftError, match="did not turn read-only"):
         await aoc.AgentOnlyComposer()._approve_gate(page, 0)  # pyright: ignore[reportPrivateUsage]
     assert {c.args for c in loc.nth.call_args_list} == {(0,)}  # the gate that was read
-    assert loc.wait_for.await_args.kwargs["state"] == "detached"
+    # It waits on the approved gate's own element, not an index that can re-resolve.
+    assert page.wait_for_function.await_args.kwargs["arg"] is loc.element_handle.return_value
+    assert loc.element_handle.await_args.kwargs["timeout"] == 5000
 
 
 @pytest.mark.asyncio
@@ -1081,9 +1394,10 @@ async def test_a_missing_editor_or_submit_is_drift_before_anything_is_sent(
     loc.first.is_visible = AsyncMock(return_value=False)  # no credits warning shown (#745)
     loc.click = AsyncMock()
     page.keyboard = MagicMock(press=AsyncMock(), insert_text=AsyncMock())
-    with pytest.raises(UiSelectorDriftError, match=f"{missing} .* missing"):
+    with pytest.raises(UiSelectorDriftError, match=f"{missing} .* missing") as info:
         await aoc.AgentOnlyComposer()._submit(page, "a cat")  # pyright: ignore[reportPrivateUsage]
     assert loc.click.await_count == (len(counts) > 1)
+    assert info.value.charged == "no"  # #1320: the submit was never clicked
 
 
 @pytest.mark.asyncio
@@ -1121,26 +1435,22 @@ async def test_an_odd_src_does_not_crash_the_size_warning(src: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("aspect", "size", "warned"),
+    ("aspect", "size"),
     [
-        (image_api.Aspect.PORTRAIT, (1200, 896), True),
-        (image_api.Aspect.PORTRAIT, (896, 1200), False),
-        (image_api.Aspect.SQUARE, (1024, 1024), False),
-        (image_api.Aspect.SQUARE, (1200, 896), True),
-        (image_api.Aspect.LANDSCAPE, (0, 0), False),  # unknown size: nothing to compare
+        (image_api.Aspect.PORTRAIT, (1200, 896)),
+        (image_api.Aspect.SQUARE, (1024, 1024)),
+        (image_api.Aspect.LANDSCAPE, (0, 0)),  # unknown size
     ],
 )
-async def test_an_image_in_the_wrong_orientation_is_warned_about_and_kept(
+async def test_an_image_in_the_wrong_orientation_is_kept_with_its_size(
     page: Page,
     monkeypatch: pytest.MonkeyPatch,
     aspect: image_api.Aspect,
     size: tuple[int, int],
-    warned: bool,
 ) -> None:
     """PREDICT mitigation 2: the directive asks for an aspect the agent may ignore. The
-    run is already billed and the file is valid, so a mismatch warns and keeps it."""
-    from structlog.testing import capture_logs
-
+    run is already billed and the file is valid, so the image is kept; the aspect is
+    checked on the saved file, like every other image path (#1534)."""
     from gflow_cli.config import reset_settings
 
     async def sized(*_: Any) -> tuple[int, int]:
@@ -1150,16 +1460,10 @@ async def test_an_image_in_the_wrong_orientation_is_warned_about_and_kept(
     monkeypatch.setenv("GFLOW_CLI_AGENT_CONFIRM", "account")
     reset_settings()
     await _load(page, kind="image")
-    with capture_logs() as logs:
-        (image,) = await aoc.run_agent_images(
-            page, image_api.GenerateImageRequest(prompt="x", aspect=aspect), project_id="p1"
-        )
+    (image,) = await aoc.run_agent_images(
+        page, image_api.GenerateImageRequest(prompt="x", aspect=aspect), project_id="p1"
+    )
     assert image.dimensions == size
-    hits = [e for e in logs if e["event"] == "migrated.agent_only.aspect_mismatch"]
-    assert bool(hits) is warned
-    if warned:
-        assert hits[0]["requested"] == aspect.value
-        assert hits[0]["got"] == f"{size[0]}x{size[1]}"
 
 
 @pytest.mark.parametrize(

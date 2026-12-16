@@ -30,16 +30,20 @@ from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from gflow_cli.data.redaction import redact_error_detail
+from gflow_cli.data.redaction import scrub_secrets
 from gflow_cli.errors import WireFormatError
 
 _XSSI_PREFIX = ")]}'"
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{120,}")
+_HEAD_DELIMITERS = " \"',[]"  # where a JSON or repr value ends
+_HEAD_SCRUB_CHARS = 4096
 
 STATUS_RUNNING = 2
 STATUS_DONE = 3
 STATUS_SUBMITTED = 6
+
+UNUSUAL_ACTIVITY_REASON = "PUBLIC_ERROR_UNUSUAL_ACTIVITY"
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,11 @@ class GenerationRecord:
     video_url: str | None = None
     poster_url: str | None = None
     size_bytes: int | None = None
+    # Flow's own failure, carried on the status cell's tail (#1111):
+    # ``[status, [code, text], [text, ...]]``. Only a failed record carries it;
+    # a running or done record has neither.
+    error_code: int | None = None
+    error_message: str | None = None
 
     @property
     def is_done(self) -> bool:
@@ -67,6 +76,14 @@ class GenerationRecord:
         """Any status the spike never observed on the happy path is a failure —
         the failure enum itself has not been captured yet, so it is surfaced raw."""
         return self.status is not None and not self.is_done and not self.is_running
+
+    @property
+    def failure_message(self) -> str:
+        """What the failure path reports (#1111): Flow's code and text when the
+        record carries them, else the bare status it used to report alone."""
+        if self.error_code is not None and self.error_message:
+            return f"Flow failed the generation (code {self.error_code}): {self.error_message}"
+        return f"migrated host reported status {self.status}"
 
 
 @dataclass(frozen=True)
@@ -210,6 +227,17 @@ def find_record(node: object, want: tuple[int, str] | None = None) -> list[Any] 
     return None
 
 
+def current_workflow(payload: Any, media_id: str) -> str | None:
+    """The workflow a ``Zzl0ze`` listing's media entry (payload slot 1) names as the clip's
+    current version (slot 3, item 4). An extended clip has one record per version (#1346)."""
+    entries = _at(payload, 1)
+    for entry in cast("list[Any]", entries) if isinstance(entries, list) else []:
+        current = _at(entry, 3, 4)
+        if _at(entry, 0) == media_id and isinstance(current, str):
+            return current
+    return None
+
+
 def _walk_lists(node: object) -> list[list[Any]]:
     items = _as_list(node)
     if items is None:
@@ -241,12 +269,60 @@ def _clip_url(value: Any) -> str | None:
     return None if url and urlsplit(url).path.startswith("/asb/") else url
 
 
-def _discovery_head(payload: Any) -> str:
+def discovery_head(payload: Any) -> str:
+    """The first 200 chars of ``payload`` for a ``WireFormatError`` discovery, scrubbed.
+
+    Public since #987 slice 2: ``migrated_character`` builds its drift error with it."""
+    # Scrub, then slice: slicing first cut tokens into fragments shorter than any token
+    # pattern's floor, and those fragments survived. Scrub only the first 4 KB (two status
+    # observers build this for every frame that does not match, a 459 KB listing), and
+    # drop the whole value that cut goes through, back to the last delimiter: once the long
+    # runs before it collapse to "<token>", any part of it (a token, an `at` value cut
+    # inside its timestamp) would slide into the head. The named secret rules run first,
+    # so the generic token rule cannot cut a Bearer token in two (CodeRabbit on #1302).
     try:
-        head = json.dumps(payload)[:200]
+        text = json.dumps(payload)
     except (TypeError, ValueError):
-        head = repr(payload)[:200]
-    return redact_error_detail(_TOKEN_RE.sub("<token>", head))
+        text = repr(payload)
+    if len(text) > _HEAD_SCRUB_CHARS:
+        text = text[:_HEAD_SCRUB_CHARS]
+        text = text[: max(text.rfind(d) for d in _HEAD_DELIMITERS) + 1]
+    return _TOKEN_RE.sub("<token>", scrub_secrets(text))[:200]
+
+
+def _decode_record(rec: list[Any]) -> GenerationRecord:
+    status_cell = _as_list(_at(rec, 5, 8))
+    status: Any = status_cell[0] if status_cell else None
+    size: Any = _at(rec, 5, 13)
+    error_code, error_message = _flow_error(status_cell)
+    return GenerationRecord(
+        workflow_id=rec[0],
+        project_id=rec[1],
+        media_id=rec[2],
+        status=status if isinstance(status, int) else None,
+        video_url=_clip_url(_at(rec, 7, 0, 8)),
+        poster_url=_url(_at(rec, 5, 10)),
+        size_bytes=size if isinstance(size, int) else None,
+        error_code=error_code,
+        error_message=error_message,
+    )
+
+
+def _no_record_error(rpcid: str, payload: Any) -> WireFormatError:
+    return WireFormatError(
+        detail=(
+            f"batchexecute {rpcid}: no generation record "
+            f"([uuid, uuid, uuid, _, _, [details…], …]) in the reply"
+        ),
+        # #948: the reporters' runs that ended here were each accepted and billed.
+        remediation_hint=(
+            "Flow may already have accepted and billed this generation. Open the "
+            "project in Flow before re-running: a blind resubmit can bill twice. File "
+            "a bug at https://github.com/ffroliva/gflow-cli/issues with this error."
+        ),
+        route=f"batchexecute:{rpcid}",
+        discovery={"rpcid": rpcid, "payload_head": discovery_head(payload)},
+    )
 
 
 def generation_record(
@@ -271,32 +347,43 @@ def generation_record(
         want = (2, media_id)
     rec = find_record(payload, want)
     if rec is None:
-        raise WireFormatError(
-            detail=(
-                f"batchexecute {rpcid}: no generation record "
-                f"([uuid, uuid, uuid, _, _, [details…], …]) in the reply"
-            ),
-            # #948: the reporters' runs that ended here were each accepted and billed.
-            remediation_hint=(
-                "Flow may already have accepted and billed this generation. Open the "
-                "project in Flow before re-running: a blind resubmit can bill twice. File "
-                "a bug at https://github.com/ffroliva/gflow-cli/issues with this error."
-            ),
-            route=f"batchexecute:{rpcid}",
-            discovery={"rpcid": rpcid, "payload_head": _discovery_head(payload)},
-        )
-    status_cell = _as_list(_at(rec, 5, 8))
-    status: Any = status_cell[0] if status_cell else None
-    size: Any = _at(rec, 5, 13)
-    return GenerationRecord(
-        workflow_id=rec[0],
-        project_id=rec[1],
-        media_id=rec[2],
-        status=status if isinstance(status, int) else None,
-        video_url=_clip_url(_at(rec, 7, 0, 8)),
-        poster_url=_url(_at(rec, 5, 10)),
-        size_bytes=size if isinstance(size, int) else None,
-    )
+        raise _no_record_error(rpcid, payload)
+    return _decode_record(rec)
+
+
+def generation_records(rpcid: str, payload: Any) -> list[GenerationRecord]:
+    """Decode every distinct generation record in one frame's payload in encounter order."""
+    records: list[GenerationRecord] = []
+    seen: set[tuple[str, str]] = set()
+    for node in _walk_lists(payload):
+        if not _is_record(node):
+            continue
+        key = (node[0], node[2])
+        if key in seen:
+            continue
+        seen.add(key)
+        records.append(_decode_record(node))
+    if not records:
+        raise _no_record_error(rpcid, payload)
+    return records
+
+
+def _flow_error(status_cell: list[Any] | None) -> tuple[int | None, str | None]:
+    """Flow's ``(code, text)`` from a failed record's status-cell tail (#1111).
+
+    The terminal record carries ``[status, [code, text], [text, ...]]``; a
+    running or done record carries ``[status]`` only. Anything else is not a
+    Flow error, so the caller falls back to the bare status.
+    """
+    if not status_cell or len(status_cell) < 2:
+        return None, None
+    pair = _as_list(status_cell[1])
+    if pair is None or len(pair) < 2:
+        return None, None
+    code, text = pair[0], pair[1]
+    if not isinstance(code, int) or not isinstance(text, str):
+        return None, None
+    return code, text
 
 
 def generation_records_carrying(
@@ -311,7 +398,8 @@ def generation_records_carrying(
     found: list[GenerationRecord] = []
     for node in _walk_lists(payload):
         request = _at(node, 5, 6, 1)
-        if not _is_record(node) or request is None:
+        # A run's own upload is an id it follows, never the clip made from it.
+        if not _is_record(node) or request is None or node[0] in wanted:
             continue
         if any(s in wanted for s in _strings(request)):
             found.append(generation_record(rpcid, node, workflow_id=node[0]))
@@ -319,18 +407,36 @@ def generation_records_carrying(
 
 
 def generation_records_matching(
-    rpcid: str, payload: Any, *, project_id: str, prompt: str, model_key: str
+    rpcid: str,
+    payload: Any,
+    *,
+    project_id: str,
+    prompt: str,
+    model_key: str,
+    source_workflow_id: str | None = None,
 ) -> list[tuple[GenerationRecord, int | None]]:
     """Every (record, ``created``) of this project with exactly this prompt and model.
 
     Finds a text-to-video clip after its submit reply was lost (#1141): no client id is
     echoed, so these are the only keys. Exact equality on purpose: a substring would match
-    a longer prompt. ``created`` is whole seconds at ``[5][0][0]``."""
+    a longer prompt. ``created`` is whole seconds at ``[5][0][0]``.
+
+    With ``source_workflow_id`` it finds an edit instead (#2041): the request list names the
+    version it edited, and an edit's model slot holds no model key. Flow was seen to pad an
+    edit's prompt with a space, so that prompt is compared stripped."""
     found: list[tuple[GenerationRecord, int | None]] = []
     for node in _walk_lists(payload):
-        if not _is_record(node) or node[1] != project_id or _at(node, 5, 1) != prompt:
+        if not _is_record(node) or node[1] != project_id:
             continue
-        if model_key in _strings(_at(node, 5, 6, 1, 0)):
+        if source_workflow_id is None:
+            matches = _at(node, 5, 1) == prompt and model_key in _strings(_at(node, 5, 6, 1, 0))
+        else:
+            matches = (
+                node[0] != source_workflow_id
+                and str(_at(node, 5, 1) or "").strip() == prompt.strip()
+                and source_workflow_id in _strings(_at(node, 5, 6, 1))
+            )
+        if matches:
             created = _at(node, 5, 0, 0)
             found.append(
                 (
@@ -339,6 +445,32 @@ def generation_records_matching(
                 )
             )
     return found
+
+
+def asb_token(url: str | None) -> str | None:
+    """The opaque media token of an ``/asb/`` URL, without its size spec (#1354).
+
+    Measured 2026-11-19: a grid tile's ``flow.google.com/asb/<token>=…`` src and its
+    ``Zzl0ze`` record's ``lh3.googleusercontent.com/asb/<token>`` poster share the token."""
+    try:
+        path = urlsplit(url or "").path
+    except ValueError:  # a malformed authority (an unclosed IPv6 bracket) names no token
+        return None
+    _, sep, rest = path.partition("/asb/")
+    token = rest.split("=", 1)[0].split("/", 1)[0]
+    return token if sep and token else None
+
+
+def generation_record_by_poster(
+    rpcid: str, payload: Any, token: str
+) -> tuple[GenerationRecord, int | None] | None:
+    """The (record, ``created``) whose poster carries ``token``, or ``None`` (#1354)."""
+    for node in _walk_lists(payload):
+        if _is_record(node) and asb_token(_url(_at(node, 5, 10))) == token:
+            created = _at(node, 5, 0, 0)
+            record = generation_record(rpcid, node, workflow_id=node[0])
+            return record, created if isinstance(created, int) else None
+    return None
 
 
 def image_records(rpcid: str, payload: Any) -> list[ImageGenerationRecord]:
@@ -413,6 +545,6 @@ def image_records(rpcid: str, payload: Any) -> list[ImageGenerationRecord]:
                 "([media_uuid, …, workflow_uuid, …, details-with-https-url]) in the reply"
             ),
             route=f"batchexecute:{rpcid}",
-            discovery={"rpcid": rpcid, "payload_head": _discovery_head(payload)},
+            discovery={"rpcid": rpcid, "payload_head": discovery_head(payload)},
         )
     return records

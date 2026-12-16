@@ -86,7 +86,7 @@ Two things to check before blaming the compose file:
 The image is two layers that matter, in this order:
 
 1. **Chrome + Xvfb** via `apt-get` — most of the ~1.6 GB, and the slow one.
-2. **`pip install gflow-cli==${GFLOW_VERSION}`** — small and fast.
+2. **`pip install gflow-cli[chain,tts]==${GFLOW_VERSION}`** — the `chain` and `tts` extras add `av` (about 100 MB, bundles FFmpeg) so that `video assemble`, `video transcribe`, `video captions` and `voice tts` (Edge) work in the image.
 
 Because the expensive layer comes first, bumping the gflow version reuses it from cache
 and only the last layer rebuilds. A version bump is seconds, not minutes.
@@ -108,12 +108,13 @@ be undone by a tidy-up that moves the ARG next to `FROM`.
 
 | Input | Pinned by | Updated by |
 |---|---|---|
-| `python:3.14-slim` base | the `FROM` line | a hand edit |
+| `python:3.14-slim` base | the `FROM` line | Dependabot (`docker` ecosystem, `/docker`, weekly) |
 | `gflow-cli` | `ARG GFLOW_VERSION` | a release, gated by `tests/test_dockerfile_version_pin.py` |
 | `google-chrome-stable` | not pinned | a rebuild |
 
 Chrome is the deliberate gap. Google's apt repo keeps only the current build, so a pinned
-version stops resolving within weeks. The consequence is worth stating plainly: **that layer caches
+version stops resolving within weeks — and Dependabot cannot see packages installed by a
+`RUN` in any case. The consequence is worth stating plainly: **that layer caches
 indefinitely, so an image rebuilt from a warm cache keeps whatever Chrome it first
 installed.** `docker compose build --no-cache` (or pruning the cache) is what refreshes it.
 

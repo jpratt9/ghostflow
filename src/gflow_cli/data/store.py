@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
+import stat
+import sys
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from importlib import resources
 from typing import TYPE_CHECKING, Self
 
+import structlog
+
 from gflow_cli.errors import DataMigrationError, DataStoreError
+from gflow_cli.winsec import create_owner_only_file, harden_files_once
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -20,6 +28,107 @@ MIGRATION_PACKAGE = "gflow_cli.data.migrations"
 BUSY_TIMEOUT_MS = 5000
 MIGRATION_RE = re.compile(r"^(?P<version>\d{4,})_.+\.sql$")
 _ROUTE_MIGRATE = "data.migrate"
+
+logger = structlog.get_logger(__name__)
+
+
+#: One thread creates the file at a time; see ``_secure_store_files``.
+_create_lock = threading.Lock()
+
+
+def _win32_opened_sidecar_paths(path: Path) -> tuple[str, str]:
+    """Sidecar paths SQLite opens on Windows (beside *path*, not a symlink target)."""
+    opened = os.path.join(os.path.realpath(path.parent), path.name)
+    return (f"{opened}-wal", f"{opened}-shm")
+
+
+def _win32_sidecar_paths(path: Path, real: str) -> tuple[str, ...]:
+    """Candidate Windows sidecar paths, keeping case-only differences distinct."""
+    opened = _win32_opened_sidecar_paths(path)
+    real_sidecars = (f"{real}-wal", f"{real}-shm")
+    return opened if opened == real_sidecars else (*opened, *real_sidecars)
+
+
+def _restrict_win32_sidecars(path: Path, real: str) -> None:
+    """Pre-create absent empty WAL/SHM files, then restrict them and the database.
+
+    Each sidecar is created owner-only, and SQLite reuses existing sidecars, so no
+    other account can open one before SQLite first writes it (issue #1559). A
+    pre-created sidecar is never removed again: a ``-wal`` can hold another
+    connection's committed frames. ``harden_files_once`` stays as the second line
+    for sidecars SQLite or another process created.
+    """
+    for sidecar in _win32_opened_sidecar_paths(path):
+        try:
+            with _create_lock:
+                if os.path.lexists(sidecar):
+                    continue
+                create_owner_only_file(sidecar)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            logger.warning("data_store_sidecar_create_failed", error=type(exc).__name__)
+    harden_files_once((real, *_win32_sidecar_paths(path, real)))
+
+
+def _create_db_file(real: str) -> None:
+    """Create the database file, owner-only from creation on Windows (issue #1559).
+
+    Raises :class:`FileExistsError` when it already exists.
+    """
+    if sys.platform == "win32":
+        try:
+            create_owner_only_file(real)
+            return
+        except FileExistsError:
+            raise
+        except OSError as exc:  # best-effort: harden_files_once still restricts it
+            logger.warning("data_store_db_create_failed", error=type(exc).__name__)
+    os.close(os.open(real, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+
+
+def _secure_store_files(path: Path) -> str | None:
+    """Create the database owner-only, or drop group/other access from an existing one.
+
+    Runs before SQLite opens the file. An existing directory is left alone:
+    ``GFLOW_CLI_DB_PATH`` can name one gflow does not own (issue #1437). On
+    Windows, absent ``-wal``/``-shm`` files are also pre-created empty and
+    hardened before ``sqlite3.connect`` so SQLite reuses them instead of
+    creating sidecars with inherited directory permissions (issue #1559).
+    """
+    # Not on Windows: there 0o700 sets a DACL that names the directory's owner, not the
+    # user, so a directory first created by an elevated run would lock the user out.
+    dir_mode = 0o777 if sys.platform == "win32" else 0o700
+    path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+    # SQLite follows a symlinked database and keeps its sidecars beside the target on POSIX.
+    real = os.path.realpath(path)
+    try:
+        # On POSIX, closing any descriptor of a file drops this process's locks on it.
+        # O_EXCL never opens an existing database; the lock keeps another thread from
+        # connecting between this open and close.
+        with _create_lock:
+            _create_db_file(real)
+    except FileExistsError:
+        pass
+    if not os.path.isfile(real):
+        return None  # no regular db, so "<path>-wal" is no sidecar
+    if sys.platform == "win32":
+        _restrict_win32_sidecars(path, real)
+        return real
+    for target in (real, f"{real}-wal", f"{real}-shm"):
+        try:
+            mode = os.lstat(target).st_mode
+            if stat.S_ISREG(mode) and mode & 0o077:
+                os.chmod(target, stat.S_IMODE(mode) & 0o700)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:  # best-effort: the open must still work
+            logger.warning(
+                "data_store_chmod_failed",
+                file=os.path.basename(target),
+                error=type(exc).__name__,
+            )
+    return real
 
 
 def _utc_now() -> str:
@@ -45,6 +154,11 @@ class Migration:
 
 
 def _load_migrations() -> list[Migration]:
+    return list(_load_packaged_migrations())
+
+
+@lru_cache(maxsize=1)
+def _load_packaged_migrations() -> tuple[Migration, ...]:
     files: list[Traversable] = []
     for item in resources.files(MIGRATION_PACKAGE).iterdir():
         if item.name.endswith(".sql"):
@@ -68,7 +182,7 @@ def _load_migrations() -> list[Migration]:
                 checksum=_checksum_sql(sql),
             ),
         )
-    return migrations
+    return tuple(migrations)
 
 
 def _sql_update_quote_state(
@@ -179,19 +293,7 @@ def inspect_schema(path: Path) -> SchemaInspection:
     expected = {m.version: m.checksum for m in migrations}
     with DataStore.open_readonly(path) as store:
         user_version = int(store.conn.execute("PRAGMA user_version").fetchone()[0])
-        table_exists = store.conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
-        ).fetchone()
-        applied = (
-            {
-                str(row["version"]): str(row["checksum"])
-                for row in store.conn.execute(
-                    "SELECT version, checksum FROM schema_migrations",
-                ).fetchall()
-            }
-            if table_exists is not None
-            else {}
-        )
+        applied = store.read_applied()
     latest_known = migrations[-1].version_number
     max_applied = max((int(version) for version in applied), default=0)
     return SchemaInspection(
@@ -211,15 +313,24 @@ class DataStore:
     @classmethod
     def open(cls, path: Path) -> DataStore:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            real = _secure_store_files(path)
             conn = sqlite3.connect(path, isolation_level=None)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-            store = cls(conn=conn, path=path)
-            store.apply_migrations()
-            return store
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                if sys.platform == "win32" and real is not None:
+                    # Another connection's last close since the first pass removes the sidecars.
+                    _restrict_win32_sidecars(path, real)
+                store = cls(conn=conn, path=path)
+                store.apply_migrations()
+                if sys.platform == "win32" and real is not None:
+                    harden_files_once(_win32_sidecar_paths(path, real))
+                return store
+            except BaseException:
+                conn.close()
+                raise
         except DataMigrationError:
             raise
         except (sqlite3.Error, OSError) as exc:
@@ -247,10 +358,10 @@ class DataStore:
                 conn.execute("PRAGMA query_only = ON")
                 conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
                 conn.execute("PRAGMA user_version").fetchone()  # probe
-            except sqlite3.Error:
+                return cls(conn=conn, path=path)
+            except BaseException:
                 conn.close()
                 raise
-            return cls(conn=conn, path=path)
         except (sqlite3.Error, OSError) as exc:
             raise DataStoreError(detail=str(exc), route="data.open_readonly") from exc
 
@@ -292,47 +403,50 @@ class DataStore:
         if not migrations:
             raise DataMigrationError(detail="no SQL migrations packaged", route=_ROUTE_MIGRATE)
 
-        table_exists = self.conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
-        ).fetchone()
         latest_known = migrations[-1].version_number
-        if table_exists is not None:
-            rows = self.conn.execute("SELECT version FROM schema_migrations").fetchall()
-            current = max((int(str(row["version"])) for row in rows), default=0)
+
+        def read_supported() -> dict[str, str]:
+            applied = self.read_applied()
+            current = max((int(version) for version in applied), default=0)
             if current > latest_known:
                 raise DataMigrationError(
                     detail=(
-                        f"database schema {current} is newer than installed schema {latest_known}"
+                        f"database schema {current} is newer than installed schema "
+                        f"{latest_known}; if gflow was just upgraded, restart this process"
                     ),
                     route=_ROUTE_MIGRATE,
                 )
+            return applied
 
-        applied = (
-            {
-                str(row["version"]): str(row["checksum"])
-                for row in self.conn.execute(
-                    "SELECT version, checksum FROM schema_migrations",
-                ).fetchall()
-            }
-            if table_exists is not None
-            else {}
-        )
-
+        applied = read_supported()
         for migration in migrations:
-            existing = applied.get(migration.version)
-            if existing is not None:
-                if existing != migration.checksum:
-                    raise DataMigrationError(
-                        detail=f"migration {migration.version} checksum drift",
-                        route=_ROUTE_MIGRATE,
-                    )
-                continue
-            with self.transaction(immediate=True):
-                for statement in _iter_sql_statements(migration.sql):
-                    self.conn.execute(statement)
-                self.conn.execute(
-                    "INSERT INTO schema_migrations(version, filename, checksum, applied_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (migration.version, migration.filename, migration.checksum, _utc_now()),
+            if migration.version not in applied:
+                with self.transaction(immediate=True):
+                    # Another process may have applied it while we waited for the write lock.
+                    applied = read_supported()
+                    if migration.version not in applied:
+                        for statement in _iter_sql_statements(migration.sql):
+                            self.conn.execute(statement)
+                        self.conn.execute(
+                            "INSERT INTO schema_migrations"
+                            "(version, filename, checksum, applied_at) "
+                            "VALUES (?, ?, ?, ?)",
+                            (migration.version, migration.filename, migration.checksum, _utc_now()),
+                        )
+                        self.conn.execute(f"PRAGMA user_version = {migration.version_number}")
+                        continue
+            if applied[migration.version] != migration.checksum:
+                raise DataMigrationError(
+                    detail=f"migration {migration.version} checksum drift",
+                    route=_ROUTE_MIGRATE,
                 )
-                self.conn.execute(f"PRAGMA user_version = {migration.version_number}")
+
+    def read_applied(self) -> dict[str, str]:
+        """``{version: checksum}`` of the applied migrations; empty before the first one."""
+        table_exists = self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+        ).fetchone()
+        if table_exists is None:
+            return {}
+        rows = self.conn.execute("SELECT version, checksum FROM schema_migrations").fetchall()
+        return {str(row["version"]): str(row["checksum"]) for row in rows}

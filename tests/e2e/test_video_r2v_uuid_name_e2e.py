@@ -37,6 +37,7 @@ from gflow_cli.api.video import (
 )
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
+from tests.e2e._redacted_env import RedactedEnv
 
 from .test_image_uuid_ref_e2e import _json_payload, _run_gflow
 
@@ -48,7 +49,8 @@ _R2V_POLL_TIMEOUT_S = 600.0
 @pytest.mark.asyncio
 @pytest.mark.e2e_video
 async def test_e2e_r2v_ref_resolved_from_catalog_uuid_display_name(
-    e2e_env: dict[str, str],
+    e2e_env: RedactedEnv,
+    e2e_profile_dir: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     install_log_capture: structlog.testing.LogCapture,
@@ -56,7 +58,6 @@ async def test_e2e_r2v_ref_resolved_from_catalog_uuid_display_name(
     """A catalog UUID's recorded display name drives an R2V picker attach."""
     import os
 
-    from gflow_cli.auth import profile_dir as _resolve_profile_dir
     from gflow_cli.config import reset_settings
 
     out = tmp_path / "out"
@@ -72,7 +73,7 @@ async def test_e2e_r2v_ref_resolved_from_catalog_uuid_display_name(
     seed_media_id = ""
     # Classic UI for the seed: the natively-agentic e2e account's agent
     # sometimes answers a t2i with a video (WireFormatError).
-    seed_env = {**e2e_env, "GFLOW_CLI_PREFER_CLASSIC": "1"}
+    seed_env = e2e_env | {"GFLOW_CLI_PREFER_CLASSIC": "1"}
     for attempt in range(3):
         seed = _run_gflow(
             [
@@ -117,9 +118,6 @@ async def test_e2e_r2v_ref_resolved_from_catalog_uuid_display_name(
     monkeypatch.delenv("GFLOW_CLI_HOME", raising=False)
     monkeypatch.delenv("GFLOW_CLI_DB_PATH", raising=False)
     reset_settings()
-    e2e_profile_dir = _resolve_profile_dir(profile_name)
-    if not e2e_profile_dir.exists():
-        pytest.skip(f"profile dir not found: {e2e_profile_dir}")
 
     req = GenerateVideoRequest(
         prompt="the compass needle spins, cinematic close-up",

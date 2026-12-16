@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import click
 import structlog
@@ -30,32 +30,62 @@ from rich.table import Table
 from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
     _FLOW_ID_RE,
+    OutputFormat,
+    _handle_gflow_error,
     _make_provider_dir,
     _resolve_profile,
     _validate_project_id,
     apply_tool_option,
+    browser_visibility_option,
+    client_visibility,
     default_project,
+    image_route,
+    image_visibility,
+    out_file_option,
+    output_format_option,
+    print_result_warnings,
+    refuse_image_prompts,
     run_with_handlers,
     safe_path_text,
     slugify_project_name,
+    spends_credits,
+    thinking_level_option,
     tool_option,
+    upscale_out_dir_option,
+    upscale_visibility,
+    validate_t2i_flags,
 )
 from gflow_cli.api import routes
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import ProjectInfo
+from gflow_cli.api.generation_route import Route
 from gflow_cli.api.image import (
+    IMAGES_MISSING_HINT,
     AgentInstruction,
     Aspect,
     GenerateImageRequest,
     ImageRef,
     Model,
+    ThinkingLevel,
+    exit_if_partial,
+    partial_missing_ids,
     recorded_in_project,
     reference_cap_for,
+    saved_images_warnings,
 )
 from gflow_cli.api.image_upscale import TargetResolution, UpsampleImageRequest
+from gflow_cli.api.submit_policy import BrowserVisibility
 from gflow_cli.api.transports import transport_choices
 from gflow_cli.api.video import is_media_uuid
-from gflow_cli.config import UiMode, get_settings, parse_jitter_range
+from gflow_cli.cli_image_gemini import (
+    provider_option,
+    refuse_gemini_options,
+    run_gemini_image,
+)
+from gflow_cli.cli_image_layers import layers, svg
+from gflow_cli.cli_image_params import I2I_PROJECT_TITLE, I2IParams, i2i_request
+from gflow_cli.cli_image_upload import upload
+from gflow_cli.config import Settings, UiMode, get_settings, parse_jitter_range
 from gflow_cli.data.models import AssetKind, OperationKind
 from gflow_cli.data.recorder import (
     OperationRecorder,
@@ -66,9 +96,11 @@ from gflow_cli.data.recorder import (
 from gflow_cli.data.repository import DataRepository, verified_local_path
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import (
+    BatchPartialError,
     ConfigurationError,
     DataIntegrityError,
     DataStoreError,
+    GFlowError,
 )
 from gflow_cli.image_batch import (
     ALLOWED_ASPECT_RATIOS as _ALLOWED_ASPECT_RATIOS,
@@ -108,9 +140,13 @@ from gflow_cli.image_batch import (
 from gflow_cli.image_batch import (
     MIN_COUNT as _MIN_COUNT,
 )
-from gflow_cli.paths import image_output_path, resolve_batch_output_dir
+from gflow_cli.paths import image_output_path, numbered_path, resolve_batch_output_dir
 from gflow_cli.profile_store import account_locale_for
-from gflow_cli.services import catalog_sync
+from gflow_cli.refresh_resolver import (
+    _build_name_resolver as _build_name_resolver,  # pyright: ignore[reportPrivateUsage]
+)
+from gflow_cli.refresh_resolver import wire_refresh_resolver as wire_refresh_resolver
+from gflow_cli.services.provider_media import refuse_provider_media
 from gflow_cli.services.reference_uploads import generate_reusing_uploads
 from gflow_cli.storage import cloud_info_from_path
 
@@ -119,7 +155,6 @@ if TYPE_CHECKING:
     from typing import Any
 
     from gflow_cli.api.dto import GeneratedImage
-    from gflow_cli.tools.invocation import AppliedTool
 
 _CmdFn = TypeVar("_CmdFn", bound="Callable[..., object]")
 
@@ -129,7 +164,6 @@ _CmdFn = TypeVar("_CmdFn", bound="Callable[..., object]")
 
 _CREATING_PROJECT_MSG = "  Creating project..."
 _T2I_PROJECT_TITLE = "gflow-cli t2i"
-_I2I_PROJECT_TITLE = "gflow-cli i2i"
 
 # `_FLOW_ID_RE` / `_validate_project_id` (Flow project/character-entity id
 # allowlist for --project / --reference-entity) live in gflow_cli._cli_helpers
@@ -243,22 +277,37 @@ def _classify_ref(ref: str) -> ImageRef | Path:
     ``_run_i2i`` can split UUID refs (wire) from local paths (UI-attached)
     without duplicating the UUID regex check.
 
+    A path that resolves to a folder is refused the same way: ``""`` and ``.``
+    resolve to the current folder, which ``strict=True`` accepts.
+
     Raises:
-        click.UsageError: if *ref* is neither a UUID nor an existing path.
+        click.UsageError: if *ref* is neither a UUID nor an existing file.
     """
     if is_media_uuid(ref):
         return ImageRef(name=ref)
+    hint = (
+        "Pass either a local image path or a 32-char hex UUID with hyphens "
+        "(from a prior `gflow image upload`)."
+    )
     try:
-        return Path(ref).resolve(strict=True)
-    except FileNotFoundError as exc:
-        msg = (
-            f"--ref {ref!r} does not exist as a file and is not a valid asset UUID. "
-            "Pass either a local image path or a 32-char hex UUID with hyphens "
-            "(from a prior `gflow image upload`)."
-        )
+        resolved = Path(ref).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:  # also bad syntax, NUL, symlink loop
+        msg = f"--ref {ref!r} does not exist as a file and is not a valid asset UUID. {hint}"
         raise click.UsageError(
             msg,
         ) from exc
+    if not resolved.is_file():
+        msg = f"--ref {ref!r} is not a file. {hint}"
+        raise click.UsageError(msg)
+    return resolved
+
+
+def _require_image(media_id: str, kind: AssetKind) -> None:
+    """Refuse a catalogued non-image: left untouched it would go direct as an image of
+    another project, a billed submit (#933)."""
+    if kind is not AssetKind.IMAGE:
+        msg = f"--ref {media_id} is a {kind.value} in your catalog, not an image."
+        raise click.UsageError(msg)
 
 
 def _enrich_uuid_refs(
@@ -291,8 +340,9 @@ def _enrich_uuid_refs(
         except (DataStoreError, OSError) as exc:
             logger.debug("image.ref_enrich_skipped", media_id=ref.name, error=str(exc)[:120])
             return ref
-        if asset is None or asset.kind is not AssetKind.IMAGE:
+        if asset is None:
             return ref
+        _require_image(ref.name, asset.kind)
 
         display_name = ref.display_name
         recorded_name = asset.metadata_json.get("display_name")
@@ -324,126 +374,6 @@ def _enrich_uuid_refs(
     except (DataStoreError, OSError) as exc:
         logger.debug("image.ref_enrich_skipped", error=str(exc)[:120])
         return refs
-
-
-class _DisplayNameWriter(Protocol):
-    """The one-method slice of :class:`DataRepository` the #546 resolver needs."""
-
-    def set_asset_display_name(
-        self, profile_name: str, flow_media_id: str, name: str, *, source: str
-    ) -> bool: ...
-
-
-def _build_name_resolver(
-    fetch_listing: Callable[[str], dict[str, Any]],
-    repo: _DisplayNameWriter,
-    *,
-    profile_name: str,
-    project_id: str | None,
-    prompt_mode: str,
-) -> Callable[[str], str | None] | None:
-    """Build the #546 refresh-on-miss resolver the transport consults.
-
-    Pure and browser-free: ``fetch_listing`` is a SYNC seam over
-    ``FlowApiClient.fetch_project_listing`` (the ~0.5s free
-    ``flow.projectInitialData`` call) — the caller owns any async bridging
-    (see :func:`wire_refresh_resolver` for the live topology).
-
-    * ``project_id is None`` -> ``None``: no listing to consult, the transport
-      keeps today's behavior.
-    * The resolver fetches THAT project's listing, parses it with
-      :func:`catalog_sync.parse_project_listing` (single source of listing
-      truth), and returns the current display name for the UUID (``None``
-      when unlisted — the transport then walks its existing fallback chain).
-    * Write-through provenance: a fresh name is persisted via
-      ``set_asset_display_name(..., source="refresh")`` ONLY when
-      ``prompt_mode == "store"``; ``redacted`` still self-heals the run
-      transiently but never writes a prompt-derived caption to disk.
-    """
-    if project_id is None:
-        return None
-
-    def _resolve(media_id: str) -> str | None:
-        listing = catalog_sync.parse_project_listing(fetch_listing(project_id))
-        fresh = listing.names.get(media_id)
-        if not fresh:
-            return None
-        if prompt_mode == "store":
-            repo.set_asset_display_name(profile_name, media_id, fresh, source="refresh")
-        return fresh
-
-    return _resolve
-
-
-class _RefreshWriteRepo:
-    """Write-through repo opening the store per call, in the calling thread.
-
-    The resolver runs on an ``asyncio.to_thread`` worker (see
-    :func:`wire_refresh_resolver`), so the sqlite handle must live entirely
-    on that thread — open, write, close per invocation (#543 S6 lesson:
-    never carry a connection across threads). Misses are rare, so the extra
-    open is negligible next to the listing fetch it accompanies.
-    """
-
-    def set_asset_display_name(
-        self, profile_name: str, flow_media_id: str, name: str, *, source: str
-    ) -> bool:
-        try:
-            with DataStore.open(get_settings().resolved_db_path()) as store:
-                return DataRepository(store).set_asset_display_name(
-                    profile_name, flow_media_id, name, source=source
-                )
-        except (DataStoreError, OSError) as exc:
-            logger.debug(
-                "image.refresh_write_skipped", media_id=flow_media_id, error=str(exc)[:120]
-            )
-            return False
-
-
-def wire_refresh_resolver(
-    client: FlowApiClient,
-    *,
-    profile_name: str,
-    project_id: str | None,
-) -> Callable[[str], str | None] | None:
-    """Bridge the async ``FlowApiClient`` into the sync #546 resolver seam.
-
-    Thread topology: the transport invokes the resolver via
-    ``asyncio.to_thread`` — OFF the event loop — so the fetch here may safely
-    block its worker thread on ``run_coroutine_threadsafe(...).result()``,
-    scheduling ``fetch_project_listing`` back onto the main loop captured at
-    build time (the loop is free: it is parked awaiting the ``to_thread``
-    call). No second browser context, no second ProfileLease — the fetch
-    rides the generation's own authenticated session.
-
-    Best-effort and never fatal: any construction failure returns ``None``
-    and generation proceeds exactly as before #546. Only a canonical-UUID
-    project id qualifies — ``fetch_project_listing`` rejects anything else,
-    so a resolver built around one could never succeed.
-    """
-    # Silent no-resolver path (no log): non-str covers test fakes whose mock
-    # project ids would otherwise make is_media_uuid raise.
-    if not isinstance(project_id, str) or not is_media_uuid(project_id):
-        return None
-    try:
-        loop = asyncio.get_running_loop()
-        settings = get_settings()
-
-        def _fetch(pid: str) -> dict[str, Any]:
-            return asyncio.run_coroutine_threadsafe(client.fetch_project_listing(pid), loop).result(
-                timeout=60.0
-            )
-
-        return _build_name_resolver(
-            _fetch,
-            _RefreshWriteRepo(),
-            profile_name=profile_name,
-            project_id=project_id,
-            prompt_mode=settings.history_prompts,
-        )
-    except Exception as exc:  # noqa: BLE001 - optional wiring, never blocks generation
-        logger.debug("image.refresh_resolver_unavailable", error=str(exc)[:120])
-        return None
 
 
 async def _resolve_project(
@@ -490,111 +420,9 @@ def image() -> None:
     """
 
 
-# ---------------------------------------------------------------------------
-# upload subcommand
-# ---------------------------------------------------------------------------
-
-
-@image.command(
-    "upload",
-    short_help="Upload a local image into an ephemeral Flow project.",
-    help=(
-        "Upload a local image (PNG/JPEG) into a fresh Flow project and print the "
-        "asset UUID + dimensions Flow inferred.\n\n"
-        "\b\n"
-        "Examples:\n"
-        "  gflow image upload hero.png\n"
-        "  gflow image upload ./shots/01.jpg --profile experiments\n\n"
-        "The asset UUID printed by this command is what later subcommands "
-        "(t2i with reference, i2i, video i2v) accept as a starting frame."
-    ),
-)
-@click.argument(
-    "path",
-    type=click.Path(
-        exists=True,
-        dir_okay=False,
-        readable=True,
-        # resolve_path follows symlinks AND canonicalises the path. Closes the
-        # exfiltration vector where `./hero.png -> ~/.ssh/id_rsa` would pass
-        # `exists=True` and silently upload a private key. The magic-byte check
-        # in `FlowApiClient.upload_image` is the second layer of defense.
-        resolve_path=True,
-        path_type=Path,
-    ),
-)
-@click.option("--profile", default=None, help="Profile name (overrides default).")
-@click.option(
-    "--transport",
-    type=click.Choice(transport_choices(), case_sensitive=False),
-    default=None,
-    help=(
-        "Override transport strategy. Falls back to GFLOW_CLI_TRANSPORT env var "
-        "or built-in default (ui_automation). Set "
-        "GFLOW_CLI_EXPERIMENTAL_TRANSPORTS=1 to enable evaluate_fetch/bearer/sapisidhash."
-    ),
-)
-def upload(path: Path, profile: str | None, transport: str | None) -> None:
-    """Upload PATH and print the asset UUID."""
-    profile_name = _resolve_profile(profile)
-    provider_dir = _make_provider_dir(profile_name)
-    settings = get_settings()
-    run_with_handlers(
-        lambda: _run_upload(
-            profile_name=profile_name,
-            profile_dir=provider_dir,
-            headless=settings.headless,
-            image_path=path,
-            transport=transport,
-        ),
-        cli_command="image upload",
-    )
-
-
-async def _run_upload(
-    *,
-    profile_name: str,
-    profile_dir: Path,
-    headless: bool,
-    image_path: Path,
-    transport: str | None = None,
-) -> None:
-    settings = get_settings()
-    recorder = OperationRecorder.open(settings)
-    try:
-        async with FlowApiClient(
-            profile_dir=profile_dir,
-            headless=headless,
-            transport=transport,
-            out_dir=settings.output_dir,
-        ) as client:
-            console.print(_CREATING_PROJECT_MSG)
-            project = await client.create_project(title="gflow-cli upload")
-            console.print(f"  Project: [dim]{project.project_id}[/dim]")
-            console.print(f"  Uploading {image_path.name}...")
-            asset = await client.upload_image(project.project_id, image_path)
-            # Render the UUID prominently — that's the load-bearing output.
-            console.print(f"[bold green]Asset UUID:[/bold green] [bold]{asset.name}[/bold]")
-            console.print(
-                f"[dim]Dimensions:[/dim] {asset.width} x {asset.height}  "
-                f"[dim]Project:[/dim] {project.project_id}",
-            )
-            try:
-                recorder.record_upload_image(
-                    profile_name=profile_name,
-                    profile_dir=profile_dir,
-                    project=project,
-                    asset=asset,
-                    image_path=image_path,
-                )
-            except DataStoreError as exc:
-                _warn_persistence_failed_after_success(
-                    exc=exc,
-                    flow_media_id=asset.name,
-                    local_path=image_path,
-                )
-    finally:
-        recorder.close()
+image.add_command(upload)
+image.add_command(layers)
+image.add_command(svg)
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +430,7 @@ async def _run_upload(
 # ---------------------------------------------------------------------------
 
 
+@spends_credits(False)
 @image.command(
     "upscale",
     short_help="Upscale a platform-generated image to 2K or 4K.",
@@ -617,19 +446,14 @@ async def _run_upload(
         "subscription; on other plans use --scale 2k."
     ),
 )
+@output_format_option(allow_id=False, is_upscale_out=True)
 @click.argument("media_id")
 @click.option(
     "--scale",
     required=True,
     help="Target resolution: 2k or 4k (4k is Ultra-only). 1k is the original.",
 )
-@click.option(
-    "--out",
-    "out_dir",
-    type=click.Path(file_okay=False, path_type=Path),
-    default=None,
-    help="Output directory (defaults to the configured gflow output dir).",
-)
+@upscale_out_dir_option()
 @click.option(
     "--project",
     "project_id",
@@ -655,6 +479,7 @@ def upscale(
     project_id: str | None,
     profile: str | None,
     transport: str | None,
+    as_json: bool = False,
 ) -> None:
     """Upscale MEDIA_ID to the requested --scale and save it locally."""
     # Validate scale + mediaId format before doing anything (fail fast, exit 2).
@@ -682,19 +507,19 @@ def upscale(
         raise click.BadParameter(str(exc)) from exc
 
     provider_dir = _make_provider_dir(profile_name)
-    settings = get_settings()
     run_with_handlers(
         lambda: _run_upscale(
             profile_dir=provider_dir,
-            headless=settings.headless,
             media_id=media_id,
             project_id=resolved_project,
             resolution=resolution,
             scale_label=scale.strip().lower(),
             out_dir=out_dir,
             transport=transport,
+            as_json=as_json,
         ),
         cli_command="image upscale",
+        as_json=as_json,
     )
 
 
@@ -730,7 +555,7 @@ def _resolve_upscale_project_id(*, media_id: str, explicit: str | None, profile_
     cataloged = _lookup_project_in_catalog(media_id, profile_name)
     if explicit is not None:
         if cataloged is not None and cataloged != explicit:
-            console.print(
+            Console(stderr=True).print(  # stderr: stdout may carry --json
                 f"[yellow]Note:[/yellow] --project {explicit} differs from the catalog's "
                 f"{cataloged} for this media id; using --project as given."
             )
@@ -755,31 +580,47 @@ def resolve_upscale_project_id(*, media_id: str, explicit: str | None, profile_n
 async def _run_upscale(
     *,
     profile_dir: Path,
-    headless: bool,
     media_id: str,
     project_id: str,
     resolution: TargetResolution,
     scale_label: str,
     out_dir: Path | None,
     transport: str | None = None,
+    as_json: bool = False,
 ) -> None:
+    refuse_provider_media([media_id], route="image.upscale")
     settings = get_settings()
     output_root = out_dir if out_dir is not None else settings.output_dir
     out_path = output_root / "images" / date.today().isoformat() / f"{media_id}_{scale_label}.png"
     async with FlowApiClient(
         profile_dir=profile_dir,
-        headless=headless,
+        visibility=upscale_visibility(
+            settings, profile_dir, media_id, scale_label, kind="image", transport=transport
+        ),
         transport=transport,
         out_dir=output_root,
     ) as client:
-        console.print(f"Upscaling [bold]{media_id}[/bold] to {scale_label.upper()}...")
+        if not as_json:
+            console.print(f"Upscaling [bold]{media_id}[/bold] to {scale_label.upper()}...")
         target = await client.upsample_image(
             media_id=media_id,
             project_id=project_id,
             target_resolution=resolution,
             out_path=out_path,
         )
-        console.print(f"[bold green]Saved:[/bold green] {safe_path_text(target)}")
+    if as_json:
+        json_output.emit(
+            json_output.upscale_result(
+                media_id=media_id,
+                project_id=project_id,
+                scale=scale_label,
+                target=target,
+                route=client.upscale_route.value,  # the route taken (#1592)
+                visibility=client.visibility.value,
+            )
+        )
+        return
+    console.print(f"[bold green]Saved:[/bold green] {safe_path_text(target)}")
 
 
 # ---------------------------------------------------------------------------
@@ -827,6 +668,7 @@ _ui_mode_option = click.option(
 )
 
 
+@spends_credits(True)
 @image.command(
     "t2i",
     short_help="Generate image(s) from a text prompt.",
@@ -845,7 +687,8 @@ _ui_mode_option = click.option(
         "--reference-entity; use --ref for a one-off image). See docs/REFERENCE_STRATEGIES.md."
     ),
 )
-@click.argument("prompts", nargs=-1, required=False)
+@browser_visibility_option()
+@click.argument("prompts", nargs=-1, required=False, callback=refuse_image_prompts)
 @click.option(
     "--prompts-file",
     "prompts_file",
@@ -869,6 +712,7 @@ _ui_mode_option = click.option(
     help="In multi-prompt mode, continue after per-prompt failures or stop at the first failure.",
 )
 @_jitter_option
+@provider_option()
 @click.option(
     "--model",
     default=_DEFAULT_MODEL,
@@ -903,33 +747,22 @@ _ui_mode_option = click.option(
         "files are written flat as <dir>/<media_name>_<n>.png."
     ),
 )
-@click.option(
-    "-o",
-    "--output",
-    "output_file",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=None,
-    help="Explicit output file path for the generated asset.",
-)
+@out_file_option(help="Explicit output file path for the generated asset.")
 @click.option("--profile", default=None, help="Profile name (overrides default).")
-@tool_option
+@tool_option("image")
 @click.option(
     "--transport",
     type=click.Choice(transport_choices(), case_sensitive=False),
     default=None,
     help=(
         "Override transport strategy. Falls back to GFLOW_CLI_TRANSPORT env var "
-        "or built-in default (ui_automation). Set "
-        "GFLOW_CLI_EXPERIMENTAL_TRANSPORTS=1 to enable evaluate_fetch/bearer/sapisidhash."
+        "or built-in default (direct_http; ui_automation is the kill switch). Set "
+        "GFLOW_CLI_EXPERIMENTAL_TRANSPORTS=1 to enable "
+        "evaluate_fetch/bearer/sapisidhash."
     ),
 )
 @_project_and_entity_options(single_prompt=True)
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Emit a machine-readable JSON result instead of a Rich table.",
-)
+@output_format_option(has_out_file=True)
 @click.option(
     "--instruction",
     "-i",
@@ -938,6 +771,7 @@ _ui_mode_option = click.option(
     help="Custom agent instruction to add or enable (only in agentic mode).",
 )
 @_ui_mode_option
+@thinking_level_option
 def t2i(  # NOSONAR
     prompts: tuple[str, ...],
     prompts_file: Path | None,
@@ -945,6 +779,8 @@ def t2i(  # NOSONAR
     continue_on_error: bool,
     jitter_spec: str | None,
     ui_mode: str | None,
+    thinking_level: str | None,
+    provider: str,
     model: str,
     aspect: str,
     count: int,
@@ -959,44 +795,55 @@ def t2i(  # NOSONAR
     reference_entity_names: tuple[str, ...],
     as_json: bool,
     instructions: tuple[str, ...],
+    output_format: str = "table",
 ) -> None:
     """Generate image(s) from one or more text prompts."""
     is_multi_prompt = len(prompts) > 1 or prompts_file is not None or read_stdin
     _validate_t2i_input(prompts, prompts_file, read_stdin)
-
-    if is_multi_prompt and output_file is not None:
-        msg = (
-            "--output is single-prompt only; remove the extra prompts or use --out for"
-            " directory output."
+    if provider.lower() == "gemini":
+        refuse_gemini_options(
+            profile=profile,
+            project=project_id,
+            project_name=project_name,
+            reference_entity=reference_entities,
+            reference_entity_name=reference_entity_names,
+            instruction=instructions,
+            ui_mode=ui_mode,
+            thinking_level=thinking_level,
+            transport=transport,
+            tool=tool_specs,
+            prompts_file=prompts_file,
+            stdin=read_stdin,
+            prompts=is_multi_prompt,
         )
-        raise click.UsageError(msg)
+        if not prompts:
+            raise click.UsageError("Provide one prompt for Gemini image generation.")
+        run_gemini_image(
+            command="image t2i",
+            request=lambda: GenerateImageRequest(
+                prompt=prompts[0],
+                aspect=Aspect.from_cli(aspect),
+                model=Model.from_cli(model),
+                count=count,
+            ),
+            count=count,
+            out=out,
+            output_file=output_file,
+            as_json=as_json,
+            output_format=output_format,
+        )
+        return
 
-    if is_multi_prompt and instructions:
-        msg = "--instruction is single-prompt only; remove the extra prompts."
-        raise click.UsageError(msg)
-
-    if is_multi_prompt and reference_entities:
-        # The batch runner does not attach entities. Loop t2i one prompt at a time
-        # (with --project) if every frame needs the same characters.
-        msg = "--reference-entity is single-prompt only; remove the extra prompts."
-        raise click.UsageError(msg)
-
-    if is_multi_prompt and as_json:
-        # --json is single-prompt only — the batch summary shape is rich-table
-        # specific and a worker shells out one prompt at a time anyway.
-        msg = "--json is single-prompt only; remove the extra prompts."
-        raise click.UsageError(msg)
-
-    if is_multi_prompt and ui_mode is not None:
-        # The batch path is env-controlled (GFLOW_CLI_UI_MODE); a per-command
-        # arm override isn't threaded through the batch runner.
-        msg = "--ui-mode is single-prompt only; set GFLOW_CLI_UI_MODE for batch runs."
-        raise click.UsageError(msg)
-
-    if ui_mode == UiMode.CLASSIC.value and instructions:
-        # Agent instructions are agentic-only; requiring classic contradicts them.
-        msg = "--ui-mode classic is incompatible with -i (instructions need the agentic UI)."
-        raise click.UsageError(msg)
+    validate_t2i_flags(
+        is_multi_prompt=is_multi_prompt,
+        output_file=output_file,
+        instructions=instructions,
+        reference_entities=reference_entities,
+        as_json=as_json,
+        output_format=output_format,
+        ui_mode=ui_mode,
+        thinking_level=thinking_level,
+    )
 
     if not is_multi_prompt:
         if not prompts:
@@ -1013,21 +860,18 @@ def t2i(  # NOSONAR
             lambda: _run_t2i(
                 profile_name=profile_name,
                 profile_dir=provider_dir,
-                headless=settings.headless,
                 req=GenerateImageRequest(
                     prompt=prompt,
                     aspect=Aspect.from_cli(aspect),
                     model=Model.from_cli(model),
+                    count=count,
                     reference_entities=tuple(reference_entities),
                     reference_entity_names=tuple(reference_entity_names),
                     original_prompt=None,
                     tool=None,
-                    instructions=(
-                        tuple(AgentInstruction(text=i) for i in instructions)
-                        if instructions
-                        else None
-                    ),
+                    instructions=tuple(AgentInstruction(text=i) for i in instructions) or None,
                     ui_mode=UiMode(ui_mode) if ui_mode else None,
+                    thinking_level=ThinkingLevel.from_cli(thinking_level),
                 ),
                 count=count,
                 out=out,
@@ -1037,10 +881,12 @@ def t2i(  # NOSONAR
                 project_id=project_id,
                 project_name=project_name,
                 as_json=as_json,
+                output_format=output_format,
                 tool_specs=tool_specs,
             ),
             cli_command="image t2i",
-            as_json=as_json,
+            as_json=as_json or output_format == OutputFormat.JSON.value,
+            output_format=output_format,
         )
 
         return
@@ -1053,11 +899,6 @@ def t2i(  # NOSONAR
         model,
         count,
     )
-    # --tool now works on the batch path too (PR2): apply each tool per prompt
-    # before submission (sequential Gemini calls, never fatal). Validation of an
-    # unknown tool/style raises a UsageError here, before any browser opens.
-    if tool_specs:
-        batch_prompts = _apply_tools_to_batch_prompts(batch_prompts, tool_specs)
     _execute_t2i_batch(
         batch_prompts,
         count,
@@ -1068,6 +909,7 @@ def t2i(  # NOSONAR
         jitter_spec,
         project_id,
         project_name,
+        tool_specs,
     )
 
 
@@ -1143,6 +985,7 @@ def _execute_t2i_batch(
     jitter_spec: str | None = None,
     project_id: str | None = None,
     project_name: str | None = None,
+    tool_specs: tuple[str, ...] = (),
 ) -> None:
     """Run a multi-prompt t2i batch and print the summary table.
 
@@ -1152,6 +995,10 @@ def _execute_t2i_batch(
     jitter_range = resolve_jitter_range(jitter_spec)
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
+    # --tool rewrites each prompt (sequential LLM calls, never fatal) after the project
+    # title passed the name rule (#1808); an unknown tool/style is a UsageError here.
+    if tool_specs:
+        batch_prompts = _apply_tools_to_batch_prompts(batch_prompts, tool_specs)
     provider_dir = _make_provider_dir(profile_name)
     settings = get_settings()
     output_dir = resolve_batch_output_dir(
@@ -1166,12 +1013,14 @@ def _execute_t2i_batch(
     console.print(f"  output_dir: [dim]{safe_path_text(output_dir)}[/dim]")
     if not continue_on_error:
         console.print("  mode: [yellow]fail-fast[/yellow]")
+    if project_id is None and project_name:  # a new project: Flow gets the stripped title
+        project_name = project_name.strip()
     recorder = OperationRecorder.open(settings)
+    title_warnings: list[dict[str, str]] = []  # #1804
     try:
         outcomes = asyncio.run(
             run_image_batch(
                 profile_dir=provider_dir,
-                headless=settings.headless,
                 transport=transport,
                 prompts=batch_prompts,
                 output_dir=output_dir,
@@ -1182,11 +1031,16 @@ def _execute_t2i_batch(
                 _recorder=recorder,
                 _command="image t2i",
                 project_id=project_id,
+                warning_sink=title_warnings,
             ),
         )
+    except BaseException:
+        print_result_warnings(console, title_warnings)  # #1820: the batch raised; keep them
+        raise
     finally:
         recorder.close()
     exit_code = render_image_batch_summary(outcomes, title=_T2I_PROJECT_TITLE)
+    print_result_warnings(console, title_warnings)
     if exit_code != 0:
         sys.exit(exit_code)
 
@@ -1234,19 +1088,21 @@ async def _download_images(
     output_root: Path,
     output_file: Path | None = None,
     saved_paths: list[Path] | None = None,
+    requested: int = 1,
 ) -> list[Path]:
     """Download each generated image to its resolved target path.
 
     Appends to ``saved_paths`` when given, so the caller keeps the files written
-    before a failure (#1035).
+    before a failure (#1035). ``requested`` picks the naming: a run that asked for
+    several images keeps numbered names even when fewer came back (#1489).
     """
     saved_paths = [] if saved_paths is None else saved_paths
     for i, img in enumerate(images, start=1):
         if output_file is not None:
-            if len(images) == 1:
+            if requested == 1:
                 target = output_file
             else:
-                target = output_file.parent / f"{output_file.stem}_{i}{output_file.suffix}"
+                target = numbered_path(output_file, i)
         elif out is not None:
             target = out / f"{img.media_name}_{i}.png"
         else:
@@ -1280,6 +1136,7 @@ async def _generate_verify_download(
     STARTED operation and their ids land in ``undownloaded``; the caller's failure
     funnel passes them on so that row ends FAILED. Generation and attribution
     errors raise before the download and keep their own path.
+    #1477: with some files saved, it returns a partial result (``saved_paths`` short).
     """
     project_id = project.project_id
     # Kwarg passed only when a resolver exists (#546) — duck-typed client
@@ -1298,9 +1155,18 @@ async def _generate_verify_download(
     saved_paths: list[Path] = []
     try:
         await _download_images(
-            client, images, out, output_root, output_file=output_file, saved_paths=saved_paths
+            client,
+            images,
+            out,
+            output_root,
+            output_file=output_file,
+            saved_paths=saved_paths,
+            requested=count,
         )
-    except BaseException:  # Ctrl-C mid-download must keep the ids too
+    except BaseException as exc:  # Ctrl-C mid-download must keep the ids too
+        if (missing := partial_missing_ids(images, saved_paths, exc)) is not None:
+            _print_undownloaded_hint(client, profile_name, project_id, missing)
+            return images, saved_paths
         undownloaded.extend(
             record_undownloaded_images_safe(
                 recorder,
@@ -1404,7 +1270,6 @@ async def _run_t2i(
     *,
     profile_name: str,
     profile_dir: Path,
-    headless: bool,
     req: GenerateImageRequest,
     count: int,
     out: Path | None,
@@ -1414,22 +1279,25 @@ async def _run_t2i(
     project_id: str | None = None,
     project_name: str | None = None,
     as_json: bool = False,
+    output_format: str = "table",
     tool_specs: tuple[str, ...] = (),
 ) -> None:
     settings = get_settings()
     recorder = OperationRecorder.open(settings)
     project: ProjectInfo | None = None
     undownloaded: list[str] = []
+    is_json = as_json or output_format == OutputFormat.JSON.value
+    quiet_output = is_json or output_format == OutputFormat.ID.value
     try:
         async with FlowApiClient(
             profile_dir=profile_dir,
-            headless=headless,
+            visibility=client_visibility(settings, (image_route(req, transport=transport),)),
             transport=transport,
             out_dir=out if out is not None else output_root,
         ) as client:
             effective_title = project_name or slugify_project_name(req.prompt, prefix="gflow-t2i")
             project, project_created = await _resolve_project(
-                client, project_id=project_id, title=effective_title, as_json=as_json
+                client, project_id=project_id, title=effective_title, as_json=quiet_output
             )
 
             # Resolve @-mentions and expand --tool specs (shared helper).
@@ -1441,10 +1309,10 @@ async def _run_t2i(
                 path="image",
                 project_id=project.project_id,
                 tool_specs=tool_specs,
-                quiet=as_json,
+                quiet=quiet_output,
             )
 
-            if not as_json:
+            if not quiet_output:
                 console.print(
                     f"  Generating {count} image(s) ({req.model.value}, {req.aspect.value})...",
                 )
@@ -1464,8 +1332,15 @@ async def _run_t2i(
                 operation_kind="t2i",
                 undownloaded=undownloaded,
             )
+            checks = [  # #1534, #1784
+                *project.title_warnings(),
+                *saved_images_warnings(req, images, saved_paths),
+            ]
 
-            if as_json:
+            if output_format == OutputFormat.ID.value:
+                for img in images[: len(saved_paths)]:
+                    click.echo(img.media_name)
+            elif is_json:
                 json_output.emit(
                     json_output.image_result(
                         command="image t2i",
@@ -1473,10 +1348,13 @@ async def _run_t2i(
                         model=req.model.value,
                         images=images,
                         saved_paths=saved_paths,
+                        requested=count,
+                        warnings=checks,
                     ),
                 )
             else:
                 _print_t2i_summary(images, saved_paths)
+                _print_missing_images_note(count, len(images), checks)
 
             _record_generated_images_safe(
                 recorder,
@@ -1490,6 +1368,7 @@ async def _run_t2i(
                 input_media_ids=[],
                 operation_kind="t2i",
             )
+            exit_if_partial(images, saved_paths)
     except Exception as exc:
         # #341: persist the failure before re-raising. A failed download already
         # left a STARTED row for `undownloaded` (#1035); this turns it FAILED.
@@ -1510,6 +1389,13 @@ async def _run_t2i(
         recorder.close()
 
 
+def _print_missing_images_note(requested: int, returned: int, warnings: list[Any]) -> None:
+    """Lines under the table: fewer images than requested (#1489), result checks (#1534)."""
+    if returned < requested:
+        console.print(f"{returned} of {requested} images returned. {IMAGES_MISSING_HINT}")
+    print_result_warnings(console, warnings)
+
+
 def _print_t2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) -> None:
     """Render a Rich table of generated images and where they landed."""
     table = Table(title=_T2I_PROJECT_TITLE)
@@ -1517,7 +1403,7 @@ def _print_t2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) ->
     table.add_column("seed", justify="right")
     table.add_column("dimensions")
     table.add_column("output_path", overflow="fold")
-    for img, path in zip(images, saved_paths, strict=True):
+    for img, path in zip(images, saved_paths, strict=False):  # a prefix when partial (#1477)
         w, h = img.dimensions
         table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
     console.print(table)
@@ -1530,6 +1416,7 @@ def _print_t2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) ->
 _BATCH_TITLE = "gflow-cli image batch"
 
 
+@spends_credits(True)
 @image.command(
     "batch",
     short_help=f"Batch-generate images from a manifest (max {_MAX_BATCH_PROMPTS}, shared project).",
@@ -1552,6 +1439,7 @@ _BATCH_TITLE = "gflow-cli image batch"
         "  gflow image batch prompts.tsv -n 4 --aspect 16:9 --out ./output\n"
     ),
 )
+@browser_visibility_option()
 @click.argument(
     "manifest",
     type=click.Path(exists=True, dir_okay=False, readable=True, path_type=Path),
@@ -1600,7 +1488,7 @@ _BATCH_TITLE = "gflow-cli image batch"
     ),
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
-@tool_option
+@tool_option("image")
 @click.option(
     "--transport",
     type=click.Choice(transport_choices(), case_sensitive=False),
@@ -1668,7 +1556,6 @@ def batch(
         outcomes = asyncio.run(
             run_manifest_image_batch(
                 profile_dir=provider_dir,
-                headless=settings.headless,
                 transport=transport,
                 prompts=prompts,
                 output_dir=output_dir,
@@ -1678,6 +1565,14 @@ def batch(
                 recorder=recorder,
             ),
         )
+    except BatchPartialError as exc:
+        # Fail-fast stop after some prompts finished: list what was saved, then the error.
+        render_image_batch_summary(list(exc.partial_results), title=_BATCH_TITLE)
+        sys.exit(_handle_gflow_error(exc, cli_command="image batch"))
+    except GFlowError as exc:
+        # A failure before any prompt ran (e.g. the migrated host) is not a
+        # per-prompt outcome; report it like every other image command.
+        sys.exit(_handle_gflow_error(exc, cli_command="image batch"))
     finally:
         recorder.close()
     exit_code = render_image_batch_summary(outcomes, title=_BATCH_TITLE)
@@ -1690,28 +1585,7 @@ def batch(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class _I2IParams:
-    """Bundles image-generation options for :func:`_run_i2i`.
-
-    Separating these from the profile/transport/output fields keeps the
-    function signature below Sonar's 13-parameter limit (S107) while preserving
-    every CLI option.
-    """
-
-    prompt: str
-    classified_refs: list[ImageRef | Path]
-    aspect: Aspect
-    model: Model
-    reference_entities: tuple[str, ...]
-    reference_entity_names: tuple[str, ...]
-    # Tool provenance (set when a --tool rewrote the prompt; recorded only).
-    original_prompt: str | None = None
-    tool: AppliedTool | None = None
-    instructions: tuple[AgentInstruction, ...] | None = None
-    ui_mode: UiMode | None = None
-
-
+@spends_credits(True)
 @image.command(
     "i2i",
     short_help="Generate image(s) from a prompt + one or more reference images.",
@@ -1730,7 +1604,8 @@ class _I2IParams:
         "--reference-entity; --ref is for one-off images). See docs/REFERENCE_STRATEGIES.md."
     ),
 )
-@click.argument("prompt")
+@browser_visibility_option()
+@click.argument("prompt", callback=refuse_image_prompts)
 @click.option(
     "--ref",
     "refs",
@@ -1742,6 +1617,7 @@ class _I2IParams:
         "For text-only generation, use `gflow image t2i` instead."
     ),
 )
+@provider_option()
 @click.option(
     "--model",
     default=_DEFAULT_MODEL,
@@ -1777,32 +1653,21 @@ class _I2IParams:
     ),
 )
 @click.option("--profile", default=None, help="Profile name (overrides default).")
-@tool_option
+@tool_option("image")
 @click.option(
     "--transport",
     type=click.Choice(transport_choices(), case_sensitive=False),
     default=None,
     help=(
         "Override transport strategy. Falls back to GFLOW_CLI_TRANSPORT env var "
-        "or built-in default (ui_automation). Set "
-        "GFLOW_CLI_EXPERIMENTAL_TRANSPORTS=1 to enable evaluate_fetch/bearer/sapisidhash."
+        "or built-in default (direct_http; ui_automation is the kill switch). Set "
+        "GFLOW_CLI_EXPERIMENTAL_TRANSPORTS=1 to enable "
+        "evaluate_fetch/bearer/sapisidhash."
     ),
 )
 @_project_and_entity_options(single_prompt=False)
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    help="Emit a machine-readable JSON result instead of a Rich table.",
-)
-@click.option(
-    "-o",
-    "--output",
-    "output_file",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=None,
-    help="Explicit output file path for the generated asset.",
-)
+@output_format_option(has_out_file=True)
+@out_file_option(help="Explicit output file path for the generated asset.")
 @click.option(
     "--instruction",
     "-i",
@@ -1811,6 +1676,7 @@ class _I2IParams:
     help="Custom agent instruction to add or enable (only in agentic mode).",
 )
 @_ui_mode_option
+@thinking_level_option
 def i2i(  # NOSONAR
     prompt: str,
     refs: tuple[str, ...],
@@ -1829,6 +1695,9 @@ def i2i(  # NOSONAR
     as_json: bool,
     instructions: tuple[str, ...],
     ui_mode: str | None,
+    thinking_level: str | None,
+    provider: str,
+    output_format: str = "table",
 ) -> None:
     """Generate image(s) from PROMPT + reference image(s) (image-to-image)."""
     if ui_mode == UiMode.CLASSIC.value and instructions:
@@ -1852,11 +1721,43 @@ def i2i(  # NOSONAR
         msg = f"{model_enum.value} accepts at most {cap} reference item(s); got {n_refs}"
         raise click.UsageError(msg)
 
+    if provider.lower() == "gemini":
+        refuse_gemini_options(
+            profile=profile,
+            project=project_id,
+            project_name=project_name,
+            reference_entity=reference_entities,
+            reference_entity_name=reference_entity_names,
+            instruction=instructions,
+            ui_mode=ui_mode,
+            thinking_level=thinking_level,
+            transport=transport,
+            tool=tool_specs,
+        )
+        run_gemini_image(
+            command="image i2i",
+            request=lambda: GenerateImageRequest(
+                prompt=prompt,
+                aspect=Aspect.from_cli(aspect),
+                model=model_enum,
+                count=count,
+                refs=tuple(ref for ref in classified_refs if isinstance(ref, ImageRef)),
+                ref_paths=tuple(ref for ref in classified_refs if isinstance(ref, Path)),
+            ),
+            count=count,
+            out=out,
+            output_file=output_file,
+            as_json=as_json,
+            output_format=output_format,
+            references=classified_refs,
+        )
+        return
+
     profile_name = _resolve_profile(profile)
     project_id = default_project(project_id, project_name, profile_name)
     provider_dir = _make_provider_dir(profile_name)
     settings = get_settings()
-    i2i_params = _I2IParams(
+    i2i_params = I2IParams(
         prompt=prompt,
         classified_refs=classified_refs,
         aspect=Aspect.from_cli(aspect),
@@ -1869,12 +1770,13 @@ def i2i(  # NOSONAR
             tuple(AgentInstruction(text=i) for i in instructions) if instructions else None
         ),
         ui_mode=UiMode(ui_mode) if ui_mode else None,
+        thinking_level=ThinkingLevel.from_cli(thinking_level),
     )
+    is_json = as_json or output_format == OutputFormat.JSON.value
     run_with_handlers(
         lambda: _run_i2i(
             profile_name=profile_name,
             profile_dir=provider_dir,
-            headless=settings.headless,
             params=i2i_params,
             count=count,
             out=out,
@@ -1884,19 +1786,38 @@ def i2i(  # NOSONAR
             project_id=project_id,
             project_name=project_name,
             as_json=as_json,
+            output_format=output_format,
             tool_specs=tool_specs,
         ),
         cli_command="image i2i",
-        as_json=as_json,
+        as_json=is_json,
+        output_format=output_format,
     )
+
+
+def _planned_i2i_visibility(
+    settings: Settings,
+    params: I2IParams,
+    profile_name: str,
+    project_id: str | None,
+    transport: str | None,
+) -> BrowserVisibility:
+    """The launch visibility of an i2i request, decided before launch on the request the
+    client sends. A new project holds none of the references, so a run without ``--project``
+    routes UI."""
+    if project_id is None:
+        return client_visibility(settings, (Route.UI,))
+    refs = [r for r in params.classified_refs if isinstance(r, ImageRef)]
+    uuid_refs = _enrich_uuid_refs(refs, profile_name, project_id=project_id)
+    request = i2i_request(params, uuid_refs)
+    return image_visibility(settings, request, project_id=project_id, transport=transport)
 
 
 async def _run_i2i(
     *,
     profile_name: str,
     profile_dir: Path,
-    headless: bool,
-    params: _I2IParams,
+    params: I2IParams,
     count: int,
     out: Path | None,
     output_root: Path,
@@ -1905,17 +1826,26 @@ async def _run_i2i(
     project_id: str | None = None,
     project_name: str | None = None,
     as_json: bool = False,
+    output_format: str = "table",
     tool_specs: tuple[str, ...] = (),
 ) -> None:
+    refuse_provider_media(
+        [ref.name for ref in params.classified_refs if isinstance(ref, ImageRef)],
+        route="image.i2i",
+    )
     settings = get_settings()
     recorder = OperationRecorder.open(settings)
     req: GenerateImageRequest | None = None
     project: ProjectInfo | None = None
     undownloaded: list[str] = []
+    is_json = as_json or output_format == OutputFormat.JSON.value
+    quiet_output = is_json or output_format == OutputFormat.ID.value
     try:
         async with FlowApiClient(
             profile_dir=profile_dir,
-            headless=headless,
+            visibility=_planned_i2i_visibility(
+                settings, params, profile_name, project_id, transport
+            ),
             transport=transport,
             out_dir=out if out is not None else output_root,
         ) as client:
@@ -1923,38 +1853,18 @@ async def _run_i2i(
                 params.prompt, prefix="gflow-i2i"
             )
             project, project_created = await _resolve_project(
-                client, project_id=project_id, title=effective_title, as_json=as_json
+                client, project_id=project_id, title=effective_title, as_json=quiet_output
             )
 
-            # Local-file refs are attached through the editor's media dialog by the
-            # ui_automation transport (the REST uploadImage path 401s — see #15/#39).
-            # Already-uploaded UUID refs go on `refs`: the transport binds them by
-            # SELECTING the existing Flow asset in the reference picker (no duplicate
-            # upload — v0.26.0, `_attach_image_uuid_refs`), falling back to uploading
-            # the asset's local file, and failing loud if neither is possible. A UUID
-            # ref is never silently dropped.
-            #
-            # That upload fallback only exists if the ref CARRIES a local file, and
-            # a bare `--ref <uuid>` has none until the catalog supplies it (#393).
+            # Local paths attach through the editor dialog; REST uploadImage returns 401 (#15/#39).
+            # UUID refs select existing Flow assets, falling back to verified catalog files;
+            # a bare UUID has no fallback until the catalog supplies it (#393).
             uuid_refs_initial = _enrich_uuid_refs(
                 [r for r in params.classified_refs if isinstance(r, ImageRef)],
                 profile_name,
                 project_id=project.project_id,
             )
-            local_ref_paths = tuple(r for r in params.classified_refs if isinstance(r, Path))
-            req = GenerateImageRequest(
-                prompt=params.prompt,
-                aspect=params.aspect,
-                model=params.model,
-                refs=tuple(uuid_refs_initial),
-                ref_paths=local_ref_paths,
-                reference_entities=params.reference_entities,
-                reference_entity_names=params.reference_entity_names,
-                original_prompt=params.original_prompt,
-                tool=params.tool,
-                instructions=params.instructions,
-                ui_mode=params.ui_mode,
-            )
+            req = i2i_request(params, uuid_refs_initial)
 
             # Resolve @-mentions (entities → reference_entities, media → refs) and
             # expand --tool specs (shared helper).
@@ -1966,11 +1876,11 @@ async def _run_i2i(
                 path="image",
                 project_id=project.project_id,
                 tool_specs=tool_specs,
-                quiet=as_json,
+                quiet=quiet_output,
             )
 
             n_refs = len(req.refs) + len(req.ref_paths)
-            if not as_json:
+            if not quiet_output:
                 console.print(
                     f"  Generating {count} image(s) with {n_refs} ref(s) "
                     f"({req.model.value}, {req.aspect.value})...",
@@ -2002,6 +1912,7 @@ async def _run_i2i(
                     ),
                 )
 
+            local_refs = req.ref_paths  # #1534: an uploaded ref keeps no local path
             # #772: a local --ref goes into the project once; later runs mention it.
             (images, saved_paths), req = await generate_reusing_uploads(
                 client,
@@ -2012,8 +1923,15 @@ async def _run_i2i(
                 project=project,
                 generate=_generate,
             )
+            checks = [  # #1534, #1784
+                *project.title_warnings(),
+                *saved_images_warnings(req, images, saved_paths, local_refs),
+            ]
 
-            if as_json:
+            if output_format == OutputFormat.ID.value:
+                for img in images[: len(saved_paths)]:
+                    click.echo(img.media_name)
+            elif is_json:
                 json_output.emit(
                     json_output.image_result(
                         command="image i2i",
@@ -2022,10 +1940,13 @@ async def _run_i2i(
                         images=images,
                         saved_paths=saved_paths,
                         ref_count=n_refs,
+                        requested=count,
+                        warnings=checks,
                     ),
                 )
             else:
                 _print_i2i_summary(images, saved_paths)
+                _print_missing_images_note(count, len(images), checks)
 
             _record_generated_images_safe(
                 recorder,
@@ -2044,6 +1965,7 @@ async def _run_i2i(
                 input_media_ids=[ref.name for ref in req.refs],
                 operation_kind="i2i",
             )
+            exit_if_partial(images, saved_paths)
     except Exception as exc:
         # #341: persist the failure before re-raising. ``req`` is None when the
         # failure predates request construction (e.g. project resolution).
@@ -2066,12 +1988,12 @@ async def _run_i2i(
 
 def _print_i2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) -> None:
     """Render a Rich table of generated images and where they landed."""
-    table = Table(title=_I2I_PROJECT_TITLE)
+    table = Table(title=I2I_PROJECT_TITLE)
     table.add_column("media_name", overflow="fold")
     table.add_column("seed", justify="right")
     table.add_column("dimensions")
     table.add_column("output_path", overflow="fold")
-    for img, path in zip(images, saved_paths, strict=True):
+    for img, path in zip(images, saved_paths, strict=False):  # a prefix when partial (#1477)
         w, h = img.dimensions
         table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
     console.print(table)

@@ -132,11 +132,12 @@ If any fails → do not resolve; return to `issue-assessment` (reply-only).
 ## Autonomy envelope (the action contract)
 
 Allowed autonomously:
-- ✅ Post one issue comment (status / reply to reporter).
+- ✅ Post status comments on the issue: the claim when work starts (step 1), the PR link
+  when it opens, and a reply to the reporter.
 - ✅ Open a **draft** PR (push a `bugfix/`-prefixed branch off `develop`).
 - ✅ Run **browser-free / credit-free** verification (unit, lint, type, recording-verif, Gemini tool-path).
 - ✅ Run the council review (`/gflow:pr-council-review` / `/gflow:branch-review`), `/gflow:check`,
-  `/gflow:doc-review` — **without asking.** These are mandated steps, not
+  `/gflow:sonar`, `/gflow:doc-review` — **without asking.** These are mandated steps, not
   offers. A general "don't spawn subagents unless the user requested it" rule does **not**
   gate them: the user requested them by invoking this workflow. Stopping to ask makes the
   maintainer re-authorize the same step every issue, and it stalls the pipeline at exactly
@@ -157,9 +158,33 @@ Urgency does not make an unverified fix verified.
 
 ## Protocol
 
-### 1. Isolate
+### 1. Isolate and claim
 Worktree off `origin/develop` on a `bugfix/<slug>` branch (use the
 `superpowers:using-git-worktrees` skill). Never work on `develop`/`main`.
+
+Then claim the issue, **before the first spike or test**, so nobody else starts the same
+fix without knowing:
+
+1. **Look first**, in three places, because each finds work the others miss:
+   - `gh issue view <N> --comments --json comments,closedByPullRequestsReferences` shows
+     claims, and PRs linked from the issue's sidebar that never mention its number.
+   - `gh pr list --state open --search "<N>"` shows PRs that cite the number.
+   - `git ls-remote --heads origin | grep -i "<N>"` shows a pushed branch with no PR yet.
+
+   If someone has claimed the issue, opened a PR or pushed a branch for it, reconcile
+   with them before writing code: review their PR, take over with credit, or agree a split.
+2. **Say so on the issue:** post one comment, for example "Working on this on
+   `bugfix/<slug>`; PR to follow." Include anything a contributor would need to avoid
+   duplicating you, such as the approach if it is already decided.
+3. **Make the work visible:** push the branch right after its first commit
+   (`git push -u origin bugfix/<slug>`), so `git ls-remote` and the branch list show it.
+   Keep pushing as you commit.
+
+> **Why.** On 2026-11-15, #1298 was worked for three hours (spike, plan, implementation,
+> reviews) on a branch that existed only locally, with no comment on the issue. At 10:34
+> a contributor opened #1303 for the same issue, with a different and weaker fix, because
+> nothing showed the issue was taken. The two efforts met only at merge time, through
+> the PR-overlap hook. A one-line claim and an early push would have prevented it.
 
 ### 2. Find the root cause — lane steps 0–2
 Apply **the surface gate** above, then:
@@ -204,10 +229,18 @@ one-line fixes skip the loop.
 `/gflow:check` clean (ruff + pyright + tests) before the PR. Scope tests
 locally (full `pytest --cov` OOMs — memory `full-test-suite-ooms`); trust CI.
 
+The engineering discipline in [`plan`](../plan/SKILL.md) § Engineering discipline applies to
+execution too: the smallest edit that turns the red test green, no drive-by refactoring, one
+logical commit per step with tests green between, and the worktree left clean (no scratch
+files, clones or temp dirs). A refactor or speed fix also records its before/after metrics
+(CRAP per function, duplicate blocks, mutation on new wiring) for the PR.
+
 ### 6. Draft PR
 `gh pr create --draft --base develop`. Body is a **plain string** (never a
 heredoc — CLAUDE.md MCP rule). Include a **Verification status** section with
-checked/unchecked boxes; use `Refs #N` when a human must still verify,
+checked/unchecked boxes, the red test's failure line from before the fix (or, when a named
+external blocker stopped the red run, that blocker in its place), and the metrics
+when step 5 recorded them; use `Refs #N` when a human must still verify,
 `Closes #N` only when fully verified here. Then run `/gflow:pr-council-review`
 (or `/gflow:branch-review` pre-push) — baseline D1–D5 **plus D14 over-engineering /
 YAGNI**, which is the lens correctness and quality reviews do not apply. Apply the
@@ -244,14 +277,16 @@ findings (or record why you declined each), then **STOP** — a human promotes a
   and enforced by `tests/features/test_e2e_binding_guard.py` rather than left to
   judgement.
 - Working on `develop` instead of a `bugfix/` branch off it (memory: `develop-divergence-recovery`).
+- Working an issue without claiming it, or on a branch that exists only locally. A
+  contributor then starts the same fix in good faith (step 1, #1298 and #1303).
 - Treating step 6's council as optional, or asking permission to run it. It is neither
   (memory: `council-review-is-standing-authorized`). Ask before merging, marking a PR
   ready, or spending credits — never before reviewing.
 ### Pipeline Continuation (Next Step Handoff)
 
 Upon completing Issue Resolution:
-1. **PR Created, CI 🟢 GREEN, and every bot review comment (CodeRabbit) answered.** CodeRabbit reviews *after* the PR opens, so a `/gflow:branch-review` run before creation cannot have seen it. Once CI settles, collect `BOT_REVIEWS` and decide on each finding per [`pr-council-review`](../pr-council-review/SKILL.md) § 5 step 7b. Post the decision on each thread (the council run only reports). Step 6 opens a **draft**, and CodeRabbit skips drafts, so the first bot review arrives only after the PR is marked ready: whoever marks it ready re-collects `BOT_REVIEWS` and triages that review, and the merge handoff waits for it. If no review starts (the `CodeRabbit` check stays `skipping`), post `@coderabbitai review`, retry once a rate limit clears, and tell the maintainer if it still does not run. A reply does not close an accepted Must-fix: fix it, then wait for CI and the new review to pass again. Then: Proactively announce: **"PR created and CI green. Next step: Phase 10 Release Pipeline (`/gflow:release`) or merge to `develop`."**
-2. **CI 🔴 FAILS:** fix what failed before merging.
+1. **PR Created, SonarCloud Gate 🟢 GREEN, and every bot review comment (CodeRabbit) answered.** CodeRabbit reviews *after* the PR opens, so a `/gflow:branch-review` run before creation cannot have seen it. Once CI settles, collect `BOT_REVIEWS` and decide on each finding per [`pr-council-review`](../pr-council-review/SKILL.md) § 5 step 7b. Post the decision on each thread (the council run only reports). A finding that appears only in a review body has no thread to answer: post one PR comment per bot review listing each such summary-only finding with its decision, so a review made after a later push gets its own comment. Step 6 opens a **draft**, and CodeRabbit skips drafts, so the first bot review arrives only after the PR is marked ready: whoever marks it ready re-collects `BOT_REVIEWS` and triages that review, and the merge handoff waits for it. If no review starts (the `CodeRabbit` check stays `skipping`), post `@coderabbitai review`, retry once a rate limit clears, and tell the maintainer if it still does not run. A reply does not close an accepted Must-fix: fix it, then wait for CI and the new review to pass again. Then: Proactively announce: **"PR created and SonarCloud gate green. Next step: Phase 10 Release Pipeline (`/gflow:release`) or merge to `develop`."**
+2. **SonarCloud Gate 🔴 FAILS:** Run `/gflow:sonar <PR#>` to resolve new code smells/coverage issues before merging.
 
 ---
 

@@ -14,6 +14,7 @@ command and an expensive one:
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ import pytest
 from click.testing import CliRunner
 
 from gflow_cli.cli import main as cli
+from gflow_cli.data.recorder import OperationRecorder
 
 MEDIA = "b9458021-fc2d-4d95-ab53-cf844c6f1079"
 PROJECT = "7d3d6bd9-a39f-4c2d-b772-146e73e539cf"
@@ -501,13 +503,13 @@ async def test_json_mode_emits_exactly_one_document_when_the_chain_aborts(
     and the failure is carried by the exit code alone."""
     from gflow_cli.api.extend_chain import ExtendChainResult
     from gflow_cli.cli_video import _extend_session
-    from gflow_cli.errors import ConfigurationError
+    from gflow_cli.errors import GFlowError
 
     _chain_spy["_result"] = ExtendChainResult(
         scene_id="s",
         completed_media_ids=["m1"],
         credits_spent=10,
-        error=ConfigurationError("refused"),
+        error=GFlowError("refused", charged="yes", next_action="reconcile"),
     )
 
     with pytest.raises(SystemExit) as exit_info:
@@ -539,6 +541,55 @@ async def test_json_mode_emits_exactly_one_document_when_the_chain_aborts(
     assert payload["request"]["mode"] == "extend"
     # #1201: a billed segment exists, so the document says so (#1159 / #1178 class).
     assert (payload["charged"], payload["next_action"]) == ("yes", "reconcile")
+
+
+@pytest.mark.parametrize("failure", ["credit_cap", "unavailable"])
+def test_extend_json_uses_error_charge_and_action(
+    failure: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from gflow_cli.api.extend_chain import ExtendChainResult
+    from gflow_cli.cli_video_reporting import _emit_extend_json_payload
+    from gflow_cli.errors import CreditCapExceededError, ExtendUnavailableError, GFlowError
+
+    error: GFlowError
+    if failure == "credit_cap":
+        error = CreditCapExceededError(quoted=10, max_credits=5)
+    else:
+        error = ExtendUnavailableError("not offered")
+    result = ExtendChainResult(scene_id="s", credits_spent=0, error=error)
+
+    _emit_extend_json_payload({}, result, None, "model", "16:9", 1, None)
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["charged"] == error.charged
+    assert payload["next_action"] == error.resolved_next_action()
+
+
+@pytest.mark.asyncio
+async def test_in_flight_poll_value_error_stays_maybe_in_extend_json(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from structlog.testing import capture_logs
+
+    from gflow_cli.api.extend_chain import run_extend_chain
+    from gflow_cli.api.video_extend import ExtendStarted
+    from gflow_cli.cli_video_reporting import _emit_extend_json_payload
+
+    class _PollValueError:
+        async def extend_video(self, **_kwargs: Any) -> ExtendStarted:
+            return ExtendStarted("media-1", "wf-1", "model", 10)
+
+        async def poll_video_status(self, media_id: str, **_kwargs: Any) -> Any:
+            raise ValueError("unexpected status shape")
+
+    with capture_logs():
+        result = await run_extend_chain(
+            _PollValueError(), media_id=MEDIA, project_id=PROJECT, scene_id="s", prompts=["go"]
+        )
+        _emit_extend_json_payload({}, result, None, "model", "16:9", 1, None)
+    payload = json.loads(capsys.readouterr().out)
+
+    assert (payload["charged"], payload["next_action"]) == ("maybe", "reconcile")
 
 
 # --------------------------------------------------------------------------
@@ -625,18 +676,140 @@ def test_the_arm_is_chosen_before_the_browser(
     assert _run_spy["aspect"] is None  # no hidden 9:16 sent to the migrated arm
 
 
-def test_the_migrated_plan_claims_no_price(runner: CliRunner, _host: Any) -> None:
+def test_the_migrated_plan_describes_pre_submit_quote(runner: CliRunner, _host: Any) -> None:
     _host("flow.google.com")
-    result = runner.invoke(cli, ["video", "extend", MEDIA, "go", "--project", PROJECT, "--dry-run"])
-    assert result.exit_code == 0
-    assert "does not report the price" in result.output
-    assert "exact amount" not in result.output
-    assert "scene" in result.output
+    result = runner.invoke(
+        cli,
+        [
+            "video",
+            "extend",
+            MEDIA,
+            "go",
+            "--project",
+            PROJECT,
+            "--duration",
+            "6",
+            "--max-credits",
+            "20",
+            "--dry-run",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.output.split())  # Rich wraps at the terminal width
+    assert "pre-submit credit quote" in flat
+    assert "6s" in flat
+    assert "grows the source clip in place" in flat
+    assert "Flow bills 8s" not in flat  # the length is the key's, not a fixed Veo 8 s
+
+
+def test_cli_accepts_local_video_duration_refs_and_credit_cap(
+    runner: CliRunner, _host: Any, _run_spy: dict[str, Any], tmp_path: Path
+) -> None:
+    _host("flow.google.com")
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    ref = tmp_path / "ref.png"
+    ref.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    result = runner.invoke(
+        cli,
+        [
+            "video",
+            "extend",
+            str(clip),
+            "camera rises",
+            "--duration",
+            "6",
+            "--ref",
+            str(ref),
+            "--max-credits",
+            "20",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert _run_spy["migrated"] is True
+    assert _run_spy["source_video"] == clip.resolve()
+    assert _run_spy["duration"] == 6
+    assert _run_spy["refs"] == (ref.resolve(),)
+    assert _run_spy["max_credits"] == 20
+
+
+def test_cli_rejects_more_than_three_refs_at_boundary(
+    runner: CliRunner, _host: Any, tmp_path: Path
+) -> None:
+    _host("flow.google.com")
+    refs = []
+    for i in range(4):
+        p = tmp_path / f"r{i}.png"
+        p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+        refs.extend(["--ref", str(p)])
+    result = runner.invoke(
+        cli, ["video", "extend", MEDIA, "go", "--project", PROJECT, *refs, "--yes"]
+    )
+    assert result.exit_code == 2
+    assert "3" in result.output
+
+
+@pytest.mark.parametrize("bad_dur", ["2", "11"])
+def test_cli_rejects_out_of_range_duration(runner: CliRunner, _host: Any, bad_dur: str) -> None:
+    _host("flow.google.com")
+    result = runner.invoke(
+        cli,
+        ["video", "extend", MEDIA, "go", "--project", PROJECT, "--duration", bad_dur, "--yes"],
+    )
+    assert result.exit_code == 2
+
+
+def test_cli_refuses_migrated_only_extend_options_on_labs_host(
+    runner: CliRunner, _host: Any, _run_spy: dict[str, Any], tmp_path: Path
+) -> None:
+    _host("labs.google")
+    clip = tmp_path / "local.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    result = runner.invoke(cli, ["video", "extend", str(clip), "go", "--duration", "5", "--yes"])
+    assert result.exit_code == 36
+    assert _run_spy == {}
+
+
+def test_migrated_payload_reports_quoted_credits_and_uploaded_source_length() -> None:
+    from gflow_cli.api.transports.batchexecute import GenerationRecord
+    from gflow_cli.api.transports.migrated_extend import ExtendOutcome
+    from gflow_cli.cli_video_reporting import _migrated_extend_payload
+
+    uploaded_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    record = GenerationRecord(
+        workflow_id="wf-up",
+        project_id=PROJECT,
+        media_id=uploaded_id,
+        status=3,
+    )
+    outcome = ExtendOutcome(
+        record=record,
+        video=None,
+        model_key="macaron_cookie_extend_5s",
+        aspect="16:9",
+        scene_id=None,
+        quoted_credits=15,
+        source_media_id=uploaded_id,
+    )
+    payload = _migrated_extend_payload(
+        outcome,
+        "out.mp4",
+        profile_name="p",
+        media_id="/tmp/clip.mp4",
+        project_id=PROJECT,
+        aspect=None,
+    )
+    assert payload["quoted_credits"] == 15
+    assert payload["credits_spent"] is None  # a pre-submit quote is not a final charge
+    assert payload["seconds_added"] == 5
+    assert payload["seconds_billed"] == 5
 
 
 class _MigratedClient:
-    def __init__(self, *, done: bool) -> None:
+    def __init__(self, *, done: bool, media: str = "new-media") -> None:
         self.done = done
+        self.media = media  # MEDIA = Flow grew the source in place (#1184)
         self.calls: list[dict[str, Any]] = []
 
     async def __aenter__(self) -> _MigratedClient:
@@ -652,12 +825,12 @@ class _MigratedClient:
 
         self.calls.append(kwargs)
         kwargs["on_started"](
-            ExtendStarted(media_id="new-media", workflow_id="new-wf", model_key="k"), "16:9"
+            ExtendStarted(media_id=self.media, workflow_id="new-wf", model_key="k"), "16:9"
         )
         record = GenerationRecord(
             workflow_id="new-wf",
             project_id=PROJECT,
-            media_id="new-media",
+            media_id=self.media,
             status=3 if self.done else 4,
             video_url=None,
             poster_url=None,
@@ -684,8 +857,15 @@ async def test_the_migrated_session_reports_one_video_result(
     rows: list[tuple[str, str]] = []
 
     class _Recorder:
+        record_migrated_extend = OperationRecorder.record_migrated_extend
+        _note_ui_run = OperationRecorder._note_ui_run  # pyright: ignore[reportPrivateUsage]
+        repository = SimpleNamespace(note_asset_ui_run=lambda *a, **k: None)
+
         def record_started_extend(self, *, started: Any, aspect: str, **_kw: Any) -> None:
             rows.append((started.media_id, aspect))
+
+        def record_completed_video(self, *args: Any, **_kw: Any) -> None:
+            pass
 
     async def _go() -> None:
         await _extend_migrated_session(
@@ -717,6 +897,218 @@ async def test_the_migrated_session_reports_one_video_result(
     assert fake.calls[0]["aspect"] is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("done", [True, False])
+async def test_an_in_place_session_notes_the_clip_only_after_success(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, done: bool
+) -> None:
+    """#1184: the submit hook is told the source id (so it can skip the in-place clip),
+    and the extend note lands only once Flow reports the clip done."""
+    from gflow_cli.cli_video import _extend_migrated_session
+
+    fake = _MigratedClient(done=done, media=MEDIA)
+    monkeypatch.setattr("gflow_cli.cli_video.FlowApiClient", lambda **_kw: fake)
+    sources: list[str | None] = []
+    notes: list[tuple[Any, ...]] = []
+    settled: list[str] = []
+
+    class _Recorder:
+        record_migrated_extend = OperationRecorder.record_migrated_extend
+        _note_ui_run = OperationRecorder._note_ui_run  # pyright: ignore[reportPrivateUsage]
+        repository = SimpleNamespace(
+            settle_pending_asset=lambda *a: settled.append(a[1]),  # a failed run settles it
+            note_asset_ui_run=lambda *a, **k: None,
+        )
+
+        def record_started_extend(self, *, source_media_id: str | None, **_kw: Any) -> None:
+            sources.append(source_media_id)
+
+        def record_extended_in_place(
+            self, *args: Any, local_path: Path | None = None, **_kw: Any
+        ) -> bool:
+            notes.append(args)
+            return True  # the clip is catalogued
+
+    with pytest.raises(SystemExit) if not done else contextlib.nullcontext():
+        await _extend_migrated_session(
+            profile_name="p",
+            profile_dir=tmp_path,
+            media_id=MEDIA,
+            prompt="go",
+            aspect=None,
+            output_file=tmp_path / "out.mp4",
+            project_id=PROJECT,
+            as_json=True,
+            recorder=_Recorder(),  # type: ignore[arg-type]
+        )
+    assert sources == [MEDIA]
+    assert notes == ([("p", MEDIA, "new-wf", "k")] if done else [])  # profile, id, workflow, key
+    assert settled == ([] if done else [MEDIA])
+
+
+@pytest.mark.asyncio
+async def test_a_same_day_rerun_does_not_overwrite_the_default_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#1184: an in-place extend keeps the source id, so the default
+    ``<date>/<media_id>_extend.mp4`` repeats for every extend of that clip. An earlier
+    run's file there must survive; the first run of the day keeps the plain name."""
+    from datetime import date
+
+    from gflow_cli.cli_video import _extend_migrated_session
+
+    monkeypatch.setattr(
+        "gflow_cli.cli_video.get_settings",
+        lambda: SimpleNamespace(output_dir=tmp_path, browser_visibility="auto"),
+    )
+    day = tmp_path / "videos" / date.today().isoformat()
+    plain = day / f"{MEDIA}_extend.mp4"
+
+    async def _run() -> Path:
+        fake = _MigratedClient(done=True, media=MEDIA)
+        monkeypatch.setattr("gflow_cli.cli_video.FlowApiClient", lambda **_kw: fake)
+        await _extend_migrated_session(
+            profile_name="p",
+            profile_dir=tmp_path,
+            media_id=MEDIA,
+            prompt="go",
+            aspect=None,
+            output_file=None,
+            project_id=PROJECT,
+            as_json=True,
+            recorder=None,
+        )
+        return fake.calls[0]["out_path"]
+
+    assert await _run() == plain
+    day.mkdir(parents=True)
+    plain.write_bytes(b"earlier extend")
+    second = await _run()
+    assert second != plain
+    assert second.parent == day
+    assert second.name.startswith(f"{MEDIA}_extend-") and second.suffix == ".mp4"
+    assert plain.read_bytes() == b"earlier extend"
+
+
+@pytest.mark.parametrize(
+    ("key", "media", "added", "billed"),
+    [
+        ("macaron_cookie_extend_4s", MEDIA, 4, 4),  # in place: the key names its length
+        ("macaron_cookie_extend", MEDIA, None, None),  # in place, no token: unknown
+        (None, MEDIA, None, None),  # in place, key unread: unknown, not Veo's 7/8
+        ("veo_3_1_extension_lite", "new-media", 7, 8),  # a separate Veo segment
+        ("macaron_cookie_extend_4s", "new-media", 7, 8),  # separate segment: name ignored
+    ],
+)
+def test_the_migrated_payload_reports_the_length_by_identity(
+    key: str | None, media: str, added: int | None, billed: int | None
+) -> None:
+    """#1184: "in place" is the returned id being the source's, not the key's name. An
+    in-place extend reads its length from the key's ``_<n>s`` token (+3.9 s measured for
+    ``_4s``) or reports it unknown; a separate segment keeps the measured 7 s / 8 s."""
+    from gflow_cli.api.transports.batchexecute import GenerationRecord
+    from gflow_cli.api.transports.migrated_extend import ExtendOutcome
+    from gflow_cli.cli_video_reporting import _migrated_extend_payload
+
+    record = GenerationRecord(
+        workflow_id="wf",
+        project_id=PROJECT,
+        media_id=media,
+        status=3,
+        video_url=None,
+        poster_url=None,
+        size_bytes=None,
+    )
+    outcome = ExtendOutcome(record=record, video=None, model_key=key, aspect="9:16", scene_id=None)
+    payload = _migrated_extend_payload(
+        outcome, "out.mp4", profile_name="p", media_id=MEDIA, project_id=PROJECT, aspect=None
+    )
+    assert (payload["seconds_added"], payload["seconds_billed"]) == (added, billed)
+    assert payload["request"]["duration"] == added
+
+
+def test_a_failed_migrated_extend_names_flows_error() -> None:
+    """#1111: the extend reads the same failed record, so both its ``--json`` result and
+    its raised error name Flow's code and text instead of the bare status."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from gflow_cli.api.transports.batchexecute import GenerationRecord
+    from gflow_cli.api.transports.migrated_extend import ExtendOutcome
+    from gflow_cli.cli_video_reporting import _migrated_extend_payload, _report_migrated_extend
+    from gflow_cli.errors import FlowApiError
+
+    flow_error = "Flow failed the generation (code 13): Generation job finished with state: FAILED"
+    record = GenerationRecord(
+        workflow_id="wf",
+        project_id=PROJECT,
+        media_id="new-media",
+        status=4,
+        error_code=13,
+        error_message="Generation job finished with state: FAILED",
+    )
+    outcome = ExtendOutcome(record=record, video=None, model_key="k", aspect="16:9", scene_id=None)
+    common: dict[str, Any] = {
+        "profile_name": "p",
+        "media_id": MEDIA,
+        "project_id": PROJECT,
+        "aspect": None,
+    }
+    assert _migrated_extend_payload(outcome, None, **common)["error_message"] == flow_error
+    with pytest.raises(FlowApiError) as info:
+        _report_migrated_extend(
+            outcome, None, as_json=False, console=Console(file=StringIO()), **common
+        )
+    assert flow_error in str(info.value)
+    assert "may have been billed" in str(info.value)
+
+
+@pytest.mark.parametrize("output_format", ["table", "id"])
+def test_a_failed_video_prints_flows_error_text_literally(
+    output_format: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#1111: Flow's error text reaches Rich; a ``[/x]`` in it must print, not raise."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from gflow_cli.api.video import VideoResult, VideoStatus
+    from gflow_cli.cli_video_reporting import _emit_video_result
+
+    text = "Flow failed the generation (code 13): bad [/x] tag"
+    result = VideoResult(
+        status=VideoStatus(
+            media_id="m", status="MEDIA_GENERATION_STATUS_FAILED", error_message=text
+        ),
+        local_path=None,
+    )
+    out = StringIO()
+    with pytest.raises(SystemExit):
+        _emit_video_result(
+            "video t2v", None, result, output_format, False, Console(file=out, width=200)
+        )
+    assert text in out.getvalue() + capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("macaron_cookie_extend_4s", 4),
+        ("macaron_cookie_extend_4s_low_priority", 4),  # `s_` is no word boundary
+        ("macaron_cookie_extend_12s", 12),
+        ("macaron_cookie_extend_4sx", None),  # not a length token
+        (None, None),
+    ],
+)
+def test_the_extend_seconds_token_is_read_from_any_omni_key(
+    key: str | None, expected: int | None
+) -> None:
+    from gflow_cli.api.transports.migrated_extend import extend_key_seconds
+
+    assert extend_key_seconds(key) == expected
+
+
 def test_json_mode_prints_no_human_plan(runner: CliRunner) -> None:
     """The plan preamble on stdout corrupted the JSON document (#882, @stgmt)."""
     result = runner.invoke(
@@ -740,6 +1132,8 @@ async def test_the_store_is_closed_even_when_the_session_fails(
         def close(self) -> None:
             closed.append(True)
 
+    # This test isolates session cleanup; the provider guard has its own catalog lookup.
+    monkeypatch.setattr("gflow_cli.cli_video.refuse_provider_media", lambda *_a, **_kw: None)
     monkeypatch.setattr("gflow_cli.cli_video.DataStore.open", lambda _p: _Store())
     monkeypatch.setattr("gflow_cli.cli_video.DataRepository", lambda _s: object())
     monkeypatch.setattr("gflow_cli.cli_video.OperationRecorder", lambda *_a, **_kw: object())
@@ -926,13 +1320,13 @@ async def test_a_render_failure_after_billed_segments_points_at_the_free_rerende
 
 
 @pytest.mark.asyncio
-async def test_a_billed_segment_whose_poll_failed_reads_billed_with_its_id(
+async def test_an_in_flight_segment_whose_poll_failed_reads_maybe_with_its_id(
     _patched_client: _FakeClient,
     _chain_spy: dict[str, Any],
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """#1201 review: credits were spent, so `yes`, even with no completed segment."""
+    """#1201: submission leaves the in-flight segment uncertain until it finishes."""
     from gflow_cli.api.extend_chain import ExtendChainResult
     from gflow_cli.cli_video import _extend_session
     from gflow_cli.errors import TransportTimeoutError
@@ -941,7 +1335,9 @@ async def test_a_billed_segment_whose_poll_failed_reads_billed_with_its_id(
         scene_id="s",
         completed_media_ids=[],
         credits_spent=10,
-        error=TransportTimeoutError("poll", operation_id="seg-1"),
+        error=TransportTimeoutError(
+            "poll", operation_id="seg-1", charged="maybe", next_action="reconcile"
+        ),
     )
     with pytest.raises(SystemExit):
         await _extend_session(
@@ -960,7 +1356,7 @@ async def test_a_billed_segment_whose_poll_failed_reads_billed_with_its_id(
             recorder=None,
         )
     payload = json.loads(capsys.readouterr().out)
-    assert (payload["charged"], payload["next_action"]) == ("yes", "reconcile")
+    assert (payload["charged"], payload["next_action"]) == ("maybe", "reconcile")
     assert payload["operation_id"] == "seg-1"
 
 
@@ -1053,7 +1449,427 @@ def test_a_resumed_rerender_keeps_the_instruction_out_of_the_command() -> None:
     from gflow_cli.cli_video import _free_rerender_hint
 
     hint = _free_rerender_hint("proj", "p", ["wf-1"], resumed=True)
-    command, _, rest = hint.partition("--output <path>")
+    command, _, rest = hint.partition("--out-file <path>")
     assert command.startswith("gflow scene create --project proj --profile p wf-1")
     assert "(" not in command
     assert "earlier clips" in rest
+
+
+@pytest.mark.asyncio
+async def test_migrated_session_new_id_leaves_row_completed_and_drives_readers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#1299 Item 1 & 4: on flow.google.com, a Veo-key extend returning a new media id
+    leaves the catalog row completed, records the local file, and drives list_videos,
+    data media, and MCP ref resolvers."""
+    from gflow_cli.cli_video import _extend_migrated_session
+    from gflow_cli.data.queries import list_videos
+    from gflow_cli.data.recorder import OperationRecorder
+    from gflow_cli.data.repository import DataRepository, verified_local_path
+    from gflow_cli.data.store import DataStore
+    from gflow_cli.mcp.tools import _ref_meta_entry
+
+    out_file = tmp_path / "out.mp4"
+    out_file.write_bytes(b"veo-segment-bytes")
+    fake = _MigratedClient(done=True, media="new-media-id")
+    monkeypatch.setattr("gflow_cli.cli_video.FlowApiClient", lambda **_kw: fake)
+
+    db_path = tmp_path / "gflow.db"
+    with DataStore.open(db_path) as store:
+        repo = DataRepository(store)
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        await _extend_migrated_session(
+            profile_name="p",
+            profile_dir=tmp_path,
+            media_id=MEDIA,
+            prompt="continue",
+            aspect=None,
+            output_file=out_file,
+            project_id=PROJECT,
+            as_json=True,
+            recorder=recorder,
+        )
+
+        row_status = store.conn.execute(
+            "SELECT status FROM assets WHERE flow_media_id = 'new-media-id'"
+        ).fetchone()
+        assert row_status is not None
+        assert row_status[0] == "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+        asset = repo.get_asset_by_flow_media_id("p", "new-media-id")
+        assert asset is not None
+        assert len(asset.local_files) == 1
+        assert verified_local_path(asset.local_files[0]) == out_file.resolve()
+
+        videos = list_videos(db_path=db_path, profile="p", limit=10, offset=0)
+        row = next(v for v in videos if v.media_id == "new-media-id")
+        assert row.status == "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+        assert row.copy_count == 1
+        assert row.local_path == str(out_file.resolve())
+
+        entry = _ref_meta_entry(asset)
+        assert entry["local_path"] == str(out_file.resolve())
+        assert entry["local_sha256"]
+
+
+@pytest.mark.asyncio
+async def test_migrated_session_in_place_drives_write_and_read_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#1299 Item 2 & 4: an in-place extend must not leave the pre-extend download as
+    verified local copy; write path invalidates stale copy and records new download;
+    all readers (list_videos, MCP refs, verified_local_path) meet at the new file."""
+    import hashlib
+
+    from gflow_cli.cli_video import _extend_migrated_session
+    from gflow_cli.data.models import AssetKind, AssetRecord, LocalFileRecord, ProjectRecord
+    from gflow_cli.data.queries import list_videos
+    from gflow_cli.data.recorder import OperationRecorder
+    from gflow_cli.data.repository import DataRepository, verified_local_path
+    from gflow_cli.data.store import DataStore
+    from gflow_cli.mcp.tools import _ref_meta_entry, _resolve_ref_local_path
+
+    pre_file = tmp_path / "old.mp4"
+    pre_file.write_bytes(b"pre-extend-bytes")
+    pre_sha = hashlib.sha256(b"pre-extend-bytes").hexdigest()
+
+    new_file = tmp_path / "grown.mp4"
+    new_file.write_bytes(b"grown-in-place-bytes")
+
+    fake = _MigratedClient(done=True, media=MEDIA)
+    monkeypatch.setattr("gflow_cli.cli_video.FlowApiClient", lambda **_kw: fake)
+
+    db_path = tmp_path / "gflow.db"
+    with DataStore.open(db_path) as store:
+        repo = DataRepository(store)
+        repo.upsert_profile("p", tmp_path)
+        repo.upsert_project(
+            ProjectRecord(
+                id="pr", profile_name="p", flow_project_id=PROJECT, title="t", source="generated"
+            )
+        )
+        repo.upsert_asset(
+            AssetRecord(
+                id="src",
+                profile_name="p",
+                flow_project_id=PROJECT,
+                flow_media_id=MEDIA,
+                flow_workflow_id="src-wf",
+                flow_media_generation_id=None,
+                kind=AssetKind.VIDEO,
+                status="MEDIA_GENERATION_STATUS_SUCCESSFUL",
+                model="veo_3_1_lite",
+                aspect_ratio="portrait",
+                width=None,
+                height=None,
+                duration_seconds=8.0,
+                seed=None,
+                metadata_json={"display_name": "source_clip"},
+            )
+        )
+        repo.upsert_local_file(
+            LocalFileRecord(
+                id="lf-old",
+                profile_name="p",
+                asset_id="src",
+                path=pre_file,
+                media_type="video/mp4",
+                bytes=len(b"pre-extend-bytes"),
+                sha256=pre_sha,
+            )
+        )
+
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        await _extend_migrated_session(
+            profile_name="p",
+            profile_dir=tmp_path,
+            media_id=MEDIA,
+            prompt="grow",
+            aspect=None,
+            output_file=new_file,
+            project_id=PROJECT,
+            as_json=True,
+            recorder=recorder,
+        )
+
+        asset = repo.get_asset_by_flow_media_id("p", MEDIA)
+        assert asset is not None
+
+        # The pre-extend copy stays in the catalog, sha256 intact, but superseded, and no
+        # lookup reader (data media, MCP task results, resolvers) lists it as live.
+        stale = store.conn.execute(
+            "SELECT sha256, superseded_at FROM local_files WHERE path = ?",
+            (str(pre_file.resolve()),),
+        ).fetchone()
+        assert stale["sha256"] == pre_sha
+        assert stale["superseded_at"] is not None
+        assert pre_file.resolve() not in [f.path for f in asset.local_files]
+
+        new_lf = next(f for f in asset.local_files if f.path == new_file.resolve())
+        assert new_lf.sha256 is not None
+        assert verified_local_path(new_lf) == new_file.resolve()
+
+        # A clip is never an MCP reference image (#1540); its ref metadata still meets here.
+        mcp_path, err = _resolve_ref_local_path(repo, "p", MEDIA)
+        assert mcp_path is None
+        assert err is not None
+        assert err["error"]["title"] == "Video Clip As Reference"
+
+        entry = _ref_meta_entry(asset)
+        assert entry["local_path"] == str(new_file.resolve())
+
+        videos = list_videos(db_path=db_path, profile="p", limit=10, offset=0)
+        row = next(v for v in videos if v.media_id == MEDIA)
+        assert row.status == "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+
+
+def test_new_id_extend_fallback_preserves_aspect_and_model(tmp_path: Path) -> None:
+    """#1299 Item 3: new-id fallback when no submit row exists must record the extend's real
+    outcome.aspect (e.g. 9:16) and outcome.model_key rather than defaulting to 16:9 and None."""
+    from gflow_cli.api.transports.batchexecute import GenerationRecord
+    from gflow_cli.api.transports.migrated_extend import ExtendOutcome
+    from gflow_cli.cli_video_reporting import _record_migrated_extend
+    from gflow_cli.data.recorder import OperationRecorder
+    from gflow_cli.data.repository import DataRepository
+    from gflow_cli.data.store import DataStore
+
+    out_file = tmp_path / "extended_9_16.mp4"
+    out_file.write_bytes(b"extended-9-16-bytes")
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = DataRepository(store)
+        repo.upsert_profile("p", tmp_path)
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        outcome = ExtendOutcome(
+            record=GenerationRecord(
+                workflow_id="wf-916",
+                project_id=PROJECT,
+                media_id="media-916",
+                status=1,
+            ),
+            video=b"extended-9-16-bytes",
+            model_key="veo_cookie_extend_portrait",
+            aspect="9:16",
+            scene_id=None,
+        )
+        _record_migrated_extend(
+            recorder,
+            out_file,
+            profile_name="p",
+            profile_dir=tmp_path,
+            media_id=MEDIA,
+            project_id=PROJECT,
+            outcome=outcome,
+        )
+        row = store.conn.execute(
+            "SELECT aspect_ratio, model FROM assets WHERE flow_media_id='media-916'"
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "9:16"
+        assert row[1] == "veo_cookie_extend_portrait"
+
+
+def test_new_id_extend_failure_or_timeout_transitions_pending_to_terminal(tmp_path: Path) -> None:
+    """#1299 Item 5: a new-id extend that fails or times out after billing (target is None)
+    must move its submit-time 'pending' row to a terminal status."""
+    from gflow_cli.api.transports.batchexecute import GenerationRecord
+    from gflow_cli.api.transports.migrated_extend import ExtendOutcome
+    from gflow_cli.api.video_extend import ExtendStarted
+    from gflow_cli.cli_video_reporting import _record_migrated_extend
+    from gflow_cli.data.recorder import OperationRecorder
+    from gflow_cli.data.repository import DataRepository
+    from gflow_cli.data.store import DataStore
+
+    with DataStore.open(tmp_path / "gflow.db") as store:
+        repo = DataRepository(store)
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        recorder.record_started_extend(
+            profile_name="p",
+            profile_dir=tmp_path,
+            project_id=PROJECT,
+            aspect="16:9",
+            started=ExtendStarted(
+                media_id="failed-ext-media",
+                workflow_id="wf-fail-1",
+                model_key="veo_extend_lite",
+                unit_cost=10,
+            ),
+        )
+        row_pending = store.conn.execute(
+            "SELECT status FROM assets WHERE flow_media_id='failed-ext-media'"
+        ).fetchone()
+        assert row_pending is not None
+        assert row_pending[0] == "pending"
+
+        failed_outcome = ExtendOutcome(
+            record=GenerationRecord(
+                workflow_id="wf-fail-1",
+                project_id=PROJECT,
+                media_id="failed-ext-media",
+                status=4,  # failed / non-done status
+            ),
+            video=None,
+            model_key="veo_extend_lite",
+            aspect="16:9",
+            scene_id=None,
+        )
+        _record_migrated_extend(
+            recorder,
+            target=None,
+            profile_name="p",
+            profile_dir=tmp_path,
+            media_id=MEDIA,
+            project_id=PROJECT,
+            outcome=failed_outcome,
+        )
+
+        row_updated = store.conn.execute(
+            "SELECT status FROM assets WHERE flow_media_id='failed-ext-media'"
+        ).fetchone()
+        assert row_updated is not None
+        assert row_updated[0] != "pending"
+        assert row_updated[0] == "MEDIA_GENERATION_STATUS_FAILED"
+
+
+def test_cli_extend_honours_the_default_project_for_an_uncatalogued_clip(
+    runner: CliRunner, _host: Any, _run_spy: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parity with every other generate command and the MCP twin: GFLOW_CLI_PROJECT."""
+    monkeypatch.setenv("GFLOW_CLI_PROJECT", PROJECT)
+    _host("flow.google.com")
+    result = runner.invoke(cli, ["video", "extend", MEDIA, "go", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert _run_spy["project_id"] == PROJECT
+
+
+def test_cli_extend_of_an_uncatalogued_clip_without_a_project_is_exit_11(
+    runner: CliRunner, _host: Any, _run_spy: dict[str, Any]
+) -> None:
+    _host("flow.google.com")
+    result = runner.invoke(cli, ["video", "extend", MEDIA, "go", "--yes", "--json"])
+    assert result.exit_code == 11
+    assert _run_spy == {}
+
+
+@pytest.mark.parametrize(
+    ("name", "data"), [("clip.webm", b"\x1aE\xdf\xa3" + b"\x00" * 12), ("notes.txt", b"hi")]
+)
+def test_cli_an_unsupported_local_file_is_exit_11_before_any_project(
+    runner: CliRunner,
+    _host: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    name: str,
+    data: bytes,
+) -> None:
+    created: list[str] = []
+
+    class _Client:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+        async def create_project(self, **_kw: Any) -> Any:
+            created.append("project")
+
+    monkeypatch.setattr("gflow_cli.cli_video.FlowApiClient", _Client)
+    monkeypatch.setattr("gflow_cli.cli_video._make_provider_dir", lambda _p: tmp_path)
+    monkeypatch.setattr("gflow_cli.cli_video._resolve_profile", lambda _p: "p")
+    _host("flow.google.com")
+    path = tmp_path / name
+    path.write_bytes(data)
+    result = runner.invoke(cli, ["video", "extend", str(path), "go", "--yes", "--json"])
+    assert result.exit_code == 11, result.output
+    error = json.loads(result.stdout)["error"]
+    assert error["charged"] == "no", error
+    assert "transport" not in error.get("remediation_hint", ""), error
+    assert created == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("migrated", [True, False])
+async def test_only_the_migrated_extend_launches_headless_by_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, migrated: bool
+) -> None:
+    """#1554: the flow.google.com extend is measured headless; labs.google is not."""
+    from gflow_cli import config
+    from gflow_cli.api.submit_policy import BrowserVisibility
+    from gflow_cli.cli_video import _extend_migrated_session, _extend_session
+
+    for name in ("GFLOW_CLI_BROWSER_VISIBILITY", "GFLOW_CLI_HEADLESS", "GFLOW_CLI_TRANSPORT"):
+        monkeypatch.delenv(name, raising=False)
+    config.reset_settings()
+    seen: list[dict[str, Any]] = []
+    fake: Any = _MigratedClient(done=True) if migrated else _FakeClient(_listing_fixture())
+
+    def _client(**kw: Any) -> Any:
+        seen.append(kw)
+        return fake
+
+    monkeypatch.setattr("gflow_cli.cli_video.FlowApiClient", _client)
+    common: dict[str, Any] = {"profile_name": "p", "profile_dir": tmp_path, "media_id": MEDIA}
+    with contextlib.suppress(Exception):  # only the launch is under test
+        if migrated:
+            await _extend_migrated_session(
+                **common,
+                prompt="continue",
+                aspect=None,
+                output_file=tmp_path / "o.mp4",
+                project_id=PROJECT,
+                as_json=True,
+                recorder=None,
+            )
+        else:
+            await _extend_session(
+                **common,
+                prompts=("continue",),
+                segments=1,
+                aspect="16:9",
+                jitter_range=(0.0, 0.0),
+                output_file=None,
+                project_id=PROJECT,
+                scene_id=None,
+                seed=None,
+                as_json=True,
+                recorder=None,
+            )
+
+    assert seen, "no client was built"
+    expected = BrowserVisibility.HEADLESS if migrated else None
+    assert seen[0].get("visibility") is expected
+
+
+def test_the_migrated_extend_json_names_its_route_and_launch() -> None:
+    """#1554: like the direct shapes, the extend result says which path and browser ran."""
+    from gflow_cli.api.transports.batchexecute import GenerationRecord
+    from gflow_cli.api.transports.migrated_extend import ExtendOutcome
+    from gflow_cli.cli_video_reporting import _migrated_extend_payload
+
+    record = GenerationRecord(
+        workflow_id="wf",
+        project_id=PROJECT,
+        media_id=MEDIA,
+        status=3,
+        video_url=None,
+        poster_url=None,
+        size_bytes=None,
+    )
+    outcome = ExtendOutcome(record=record, video=None, model_key="k", aspect="16:9", scene_id=None)
+    payload = _migrated_extend_payload(
+        outcome,
+        "out.mp4",
+        profile_name="p",
+        media_id=MEDIA,
+        project_id=PROJECT,
+        aspect=None,
+        visibility="headless",
+    )
+    assert (payload["route"], payload["visibility"], payload["retried"]) == (
+        "ui",
+        "headless",
+        False,
+    )

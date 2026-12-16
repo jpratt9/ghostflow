@@ -22,7 +22,7 @@ something a pipeline can act on, and a small exit-code core is stable.
   document ([#1201](https://github.com/ffroliva/gflow-cli/issues/1201)), and a stable exit-code core with a deprecation cycle ([#1202](https://github.com/ffroliva/gflow-cli/issues/1202), breaking).
 - Lifecycle verbs: `--no-wait`, `status`, `wait` ([#1194](https://github.com/ffroliva/gflow-cli/issues/1194)); `download` and `generations`
   ([#1195](https://github.com/ffroliva/gflow-cli/issues/1195)); `cancel`, local only and explicit that a submitted generation cannot be cancelled
-  on the server ([#1198](https://github.com/ffroliva/gflow-cli/issues/1198)); `reconcile` ([#1199](https://github.com/ffroliva/gflow-cli/issues/1199)); `upload` ([#1200](https://github.com/ffroliva/gflow-cli/issues/1200)); `image gen` / `video gen`
+  on the server ([#1198](https://github.com/ffroliva/gflow-cli/issues/1198)); `reconcile` ([#1199](https://github.com/ffroliva/gflow-cli/issues/1199)); `upload` ([#1200](https://github.com/ffroliva/gflow-cli/issues/1200)); `image generate` / `video generate`
   bridge verbs ([#1193](https://github.com/ffroliva/gflow-cli/issues/1193)).
 - **Browser to submit, HTTP to observe.** The [#1192](https://github.com/ffroliva/gflow-cli/issues/1192) spike measured that `flow.google.com`'s
   own read calls (status, listing, balance) answer without a page, and that the signed clip
@@ -57,7 +57,7 @@ The CLI and the MCP server are two doors onto one product, and every CLI capabil
 MCP twin or a recorded reason it does not.
 
 - Server-directed tasks and bounded waits: [#1105](https://github.com/ffroliva/gflow-cli/issues/1105), [#481](https://github.com/ffroliva/gflow-cli/issues/481).
-- Missing twins: video extend ([#884](https://github.com/ffroliva/gflow-cli/issues/884)), character create ([#691](https://github.com/ffroliva/gflow-cli/issues/691)).
+- Missing twins: video extend ([#884](https://github.com/ffroliva/gflow-cli/issues/884)), character create from a prompt ([#691](https://github.com/ffroliva/gflow-cli/issues/691); the `--image` path has `gflow_character_create`).
 - Distribution: Docker MCP Catalog ([#822](https://github.com/ffroliva/gflow-cli/issues/822)).
 
 ## Onboarding and evidence
@@ -68,8 +68,9 @@ MCP twin or a recorded reason it does not.
 
 ## Out of scope
 
-Google's separately billed Gemini / Vertex AI generation APIs. gflow drives Flow, with the
-user's own Google account.
+Vertex AI generation APIs, and Flow-only features (projects, characters, instruction cards,
+scenes) on the separately billed Gemini API. gflow drives Flow with the user's own Google
+account; the Gemini API is an explicit option for `image t2i` and `image i2i` only.
 
 ---
 

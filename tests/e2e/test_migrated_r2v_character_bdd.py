@@ -12,7 +12,7 @@ see ``docs/E2E_TESTING.md`` § BDD-bound e2e::
 2026-09-07. Offline tests cannot show whether Flow still answers an entity-bound submit
 with a record, or whether the body still carries the entity id the guard requires.
 
-**Cost.** The two generating scenarios spend Veo credits (12 per clip measured on
+**Cost.** The three generating scenarios spend Veo credits (12 per clip measured on
 2026-10-26) and run only with ``GFLOW_CLI_E2E_RUN_VIDEO=1``. The id-only refusal is $0
 and always runs. Each generating run uploads one small reference image to the project.
 """
@@ -32,6 +32,7 @@ import structlog
 from pytest_bdd import given, scenarios, then, when
 
 from gflow_cli.mcp import tools as mcp_tools
+from tests.e2e._redacted_env import RedactedEnv
 
 scenarios("../features/migrated_r2v_character.feature")
 
@@ -71,19 +72,26 @@ def _ref(tmp_path: Path) -> Path:
     return ref
 
 
-def _run_cli(world: dict[str, Any], e2e_env: dict[str, str], tmp_path: Path, *extra: str) -> None:
+def _run_cli(
+    world: dict[str, Any],
+    e2e_env: RedactedEnv,
+    tmp_path: Path,
+    *extra: str,
+    verb: str = "r2v",
+    with_ref: bool = True,
+) -> None:
     out = tmp_path / "cli"
     world["out"] = out
+    ref = ["--ref", str(_ref(tmp_path))] if with_ref else []
     world["proc"] = subprocess.run(  # noqa: S603 - fixed argv, our own CLI
         [
             sys.executable,
             "-m",
             "gflow_cli",
             "video",
-            "r2v",
+            verb,
             _PROMPT.format(name=world["character"]),
-            "--ref",
-            str(_ref(tmp_path)),
+            *ref,
             *extra,
             "--project",
             world["project"],
@@ -92,7 +100,7 @@ def _run_cli(world: dict[str, Any], e2e_env: dict[str, str], tmp_path: Path, *ex
             "--out-dir",
             str(out),
         ],
-        env={**e2e_env, "GFLOW_CLI_LOG_LEVEL": "INFO"},
+        env=e2e_env | {"GFLOW_CLI_LOG_LEVEL": "INFO"},
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -102,7 +110,7 @@ def _run_cli(world: dict[str, Any], e2e_env: dict[str, str], tmp_path: Path, *ex
 
 
 @when("the CLI generates an r2v clip of the character with a local reference image")
-def _cli(world: dict[str, Any], e2e_env: dict[str, str], tmp_path: Path) -> None:
+def _cli(world: dict[str, Any], e2e_env: RedactedEnv, tmp_path: Path) -> None:
     _require_paid()
     _run_cli(
         world,
@@ -115,8 +123,30 @@ def _cli(world: dict[str, Any], e2e_env: dict[str, str], tmp_path: Path) -> None
     )
 
 
+@when("the CLI video generate runs with only the character and no reference image")
+def _cli_entity_only(world: dict[str, Any], e2e_env: RedactedEnv, tmp_path: Path) -> None:
+    _require_paid()
+    _run_cli(
+        world,
+        e2e_env,
+        tmp_path,
+        "--reference-entity",
+        world["entity"],
+        "--reference-entity-name",
+        world["character"],
+        "--json",
+        verb="generate",
+        with_ref=False,
+    )
+
+
+@then("the JSON result names the r2v mode")
+def _cli_mode_r2v(world: dict[str, Any]) -> None:
+    assert json.loads(world["proc"].stdout)["mode"] == "r2v", world["proc"].stdout[-2000:]
+
+
 @when("the CLI generates an r2v clip with an entity id and no name")
-def _cli_id_only(world: dict[str, Any], e2e_env: dict[str, str], tmp_path: Path) -> None:
+def _cli_id_only(world: dict[str, Any], e2e_env: RedactedEnv, tmp_path: Path) -> None:
     _run_cli(world, e2e_env, tmp_path, "--reference-entity", world["entity"])
 
 

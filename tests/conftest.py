@@ -19,17 +19,84 @@ before and after every test. Without this, any test that calls
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import pytest
-import structlog
+# Tests import browser_cookie3 directly to patch it; on Windows that would load its
+# shadowcopy dependency (WMI over COM) into the worker, which gflow never does (#1905).
+# Same guard as gflow_cli.auth.cookies._browser_cookie3, set before any other import here
+# and so before any test module loads.
+sys.modules.setdefault("shadowcopy", None)  # type: ignore[assignment]
+
+import os  # noqa: E402
+from collections.abc import Iterator  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import av  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+import structlog  # noqa: E402
 
 # Shared doctor fixture (#542) — defined next to its CHECK_IDS constant in
 # tests/fixtures/doctor_env.py; re-exported here so pytest registers it for
 # both tests/services/test_doctor.py and tests/cli/test_cli_doctor.py.
-from tests.fixtures.doctor_env import healthy_doctor_env  # noqa: F401
+from tests.fixtures.doctor_env import healthy_doctor_env  # noqa: E402, F401
+
+# Report scrubber plugin to mask environment secrets in failure reports (#1382).
+pytest_plugins = ["tests._secret_scrub"]
+
+
+@pytest.fixture(scope="session")
+def assembly_media(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Generate deterministic 4-second H.264/AAC clips and auxiliary tones."""
+    root = tmp_path_factory.mktemp("assembly-media")
+    rate, frames = 24, 96
+
+    def write_audio(path: Path, frequency: int, level: float, *, bursts: bool = False) -> None:
+        samples = np.arange(rate * 4 * 44100 // rate, dtype=np.float32) / 44100
+        signal = level * np.sin(2 * np.pi * frequency * samples)
+        if bursts:
+            signal *= (samples % 1) < 0.5
+        with av.open(str(path), "w", format="mp4") as output:
+            stream = output.add_stream("aac", rate=44100)
+            stream.layout, stream.format = "stereo", "fltp"
+            for start in range(0, len(signal), 1024):
+                block = np.vstack([signal[start : start + 1024]] * 2)
+                frame = av.AudioFrame.from_ndarray(block, format="fltp", layout="stereo")
+                frame.sample_rate, frame.pts = 44100, start
+                for packet in stream.encode(frame):
+                    output.mux(packet)
+            for packet in stream.encode():
+                output.mux(packet)
+
+    clip = root / "clip.mp4"
+    with av.open(str(clip), "w", format="mp4") as output:
+        video = output.add_stream("libx264", rate=rate)
+        video.width, video.height, video.pix_fmt = 1280, 720, "yuv420p"
+        audio = output.add_stream("aac", rate=44100)
+        audio.layout, audio.format = "stereo", "fltp"
+        for index in range(frames):
+            frame = av.VideoFrame(1280, 720, "yuv420p")
+            frame.pts = index
+            for packet in video.encode(frame):
+                output.mux(packet)
+        for packet in video.encode():
+            output.mux(packet)
+        tone = 0.6 * np.sin(2 * np.pi * 440 * np.arange(44100 * 4) / 44100)
+        for start in range(0, len(tone), 1024):
+            block = np.vstack([tone[start : start + 1024]] * 2).astype(np.float32)
+            frame = av.AudioFrame.from_ndarray(block, format="fltp", layout="stereo")
+            frame.sample_rate, frame.pts = 44100, start
+            for packet in audio.encode(frame):
+                output.mux(packet)
+        for packet in audio.encode():
+            output.mux(packet)
+    music, voice = root / "music.m4a", root / "voice.m4a"
+    write_audio(music, 220, 0.6)
+    write_audio(voice, 880, 0.6, bursts=True)
+    return {"clip": clip, "music": music, "voice": voice}
 
 
 def _assert_source_under_test_is_this_tree() -> None:
@@ -164,6 +231,7 @@ def _isolate_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     strips all ``GFLOW_CLI_*`` vars and already covers this case.
     """
     from gflow_cli.config import reset_settings
+    from gflow_cli.telemetry import killed
 
     monkeypatch.setenv("GFLOW_CLI_HOME", str(tmp_path / "gflow_home"))
     monkeypatch.setenv("GFLOW_CLI_DB_PATH", str(tmp_path / "test_gflow.db"))
@@ -174,6 +242,8 @@ def _isolate_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     monkeypatch.setenv("GFLOW_CLI_UPDATE_CHECK", "0")
     # #1164: usage counters stay off in tests; tests/test_telemetry.py unsets this.
     monkeypatch.setenv("GFLOW_CLI_TELEMETRY", "0")
+    # A developer testing the #1202 opt-in must not change every exit code the suite pins.
+    monkeypatch.delenv("GFLOW_CLI_EXIT_CODES", raising=False)
     # #864: the MCP entry points write a lease-wait default straight into os.environ
     # (production wants it process-wide). Recording the variable here makes teardown
     # remove it, so a test that runs `run_http` unpatched cannot turn every later
@@ -181,8 +251,25 @@ def _isolate_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     monkeypatch.setenv("GFLOW_CLI_LEASE_WAIT_SECONDS", "0")
     monkeypatch.delenv("GFLOW_CLI_LEASE_WAIT_SECONDS")
     reset_settings()
+    # `killed()` is process-cached: a test that ran with telemetry on would leave every
+    # later test on the same worker counting, which adds thread hops to MCP tool calls.
+    killed.cache_clear()
     yield
     reset_settings()
+    killed.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _display_available(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests fake the browser, so a headed launch must not depend on the host's display.
+
+    Without this, a CI runner (Linux, no DISPLAY) fails every test that builds a real
+    ``FlowApiClient`` under ``auto`` with exit 28, while Windows and macOS never run the check.
+    Tests of the check itself patch ``_on_linux`` back to ``True`` and clear DISPLAY.
+    """
+    if any(request.node.get_closest_marker(m) for m in ("e2e", "live")):
+        return
+    monkeypatch.setattr("gflow_cli.api.client._on_linux", lambda: False)
 
 
 @pytest.fixture(autouse=True)
@@ -207,6 +294,75 @@ def _no_outbound_network(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
     # #1229: the credits read tries the profile's cookie jar and flow.google.com first. Off
     # here, so a credits test reaches the page fake it installs; the wire tests turn it on.
     monkeypatch.setenv("GFLOW_CLI_WIRE_READS", "0")
+
+
+@pytest.fixture(autouse=True)
+def _reset_winsec_caches() -> Iterator[None]:
+    """Keep process-wide SID and file-ACL caches from leaking fake responses between tests."""
+    from gflow_cli import winsec
+
+    clear_sid = getattr(winsec._current_user_sid, "cache_clear", None)
+    if clear_sid is not None:
+        clear_sid()
+    winsec._file_acl_cache.clear()
+    yield
+    if clear_sid is not None:
+        clear_sid()
+    winsec._file_acl_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_tool_registry() -> Iterator[None]:
+    """Load each test's tools from its own home: the registry is cached per process, so a user
+    tool one test wrote (an override of a built-in) would otherwise answer the next test."""
+    from gflow_cli.tools.registry import reset_registry
+
+    reset_registry()
+    yield
+    reset_registry()
+
+
+@pytest.fixture(autouse=True)
+def _reset_telemetry_run_facts() -> Iterator[None]:
+    """Keep a run fact one test noted (engine, host, transport) out of another test's record.
+
+    ``telemetry._PROCESS_FACTS`` is process-wide, and only ``record()`` clears it, so a test
+    that notes a transport without recording leaked it into the next counted run.
+    """
+    from gflow_cli import telemetry
+
+    telemetry._PROCESS_FACTS.clear()
+    yield
+    telemetry._PROCESS_FACTS.clear()
+
+
+class _EveryProject:
+    def __contains__(self, _key: object) -> bool:
+        return True
+
+    def add(self, _key: object) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _direct_projects_found(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline, the direct route's project read (#1864) counts every project as found, so a
+    mocked Flow is not asked ``ngNC2``. ``test_direct_http_missing_project.py`` restores the
+    real check; e2e tests always run it."""
+    if request.node.get_closest_marker("e2e") is None:
+        from gflow_cli.api.transports.direct_http import _session
+
+        monkeypatch.setattr(_session, "_found_projects", _EveryProject())
+
+
+@pytest.fixture(autouse=True)
+def _reset_docs_catalog_cache() -> Iterator[None]:
+    """Keep process-wide docs_catalog caching from leaking mocked dirs across tests."""
+    from gflow_cli import docs_catalog
+
+    docs_catalog.clear_cache()
+    yield
+    docs_catalog.clear_cache()
 
 
 @pytest.fixture
@@ -246,5 +402,6 @@ def fresh_wire(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     flow_wire.reset_state()
     monkeypatch.setattr(flow_wire, "getproxies", dict)
+    monkeypatch.setattr(flow_wire, "_native_os_proxies", dict)
     yield
     flow_wire.reset_state()

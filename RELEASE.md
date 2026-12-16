@@ -5,8 +5,8 @@ Git tags. The release workflow is `.github/workflows/release.yml`.
 
 ## Current Policy
 
-- `0.x` versions are alpha-quality releases: useful for real testing, but APIs
-  may change before `1.0.0`.
+- `0.x` versions are beta releases, live-verified against Google Flow, but APIs
+  may still change before `1.0.0`.
 - PEP 440 prerelease tags use the form `vX.Y.ZaN`, `vX.Y.ZbN`, or `vX.Y.ZrcN`.
   Example: `v0.4.0a2`.
 - Stable tags use the form `vX.Y.Z`. Example: `v0.4.0`.
@@ -94,7 +94,7 @@ python -m pip install --pre gflow-cli
    git branch --show-current
    git rev-list HEAD..origin/main
    ```
-3. Run quality gates (`/gflow:check` — the same eleven commands AGENTS.md lists):
+3. Run quality gates (`/gflow:check` — the same twelve commands AGENTS.md lists):
    ```bash
    uv run python scripts/ci/check_repo_hygiene.py
    uv run python scripts/ci/check_size.py
@@ -103,6 +103,7 @@ python -m pip install --pre gflow-cli
    uv run python scripts/ci/generate_website_docs.py --check
    uv run python scripts/ci/check_council_memory.py
    uv run python scripts/ci/generate_plugin_skills.py --check
+   uv run python scripts/ci/check_commit_trailers.py
    uv run ruff check src tests
    uv run ruff format --check src tests
    uv run pyright src

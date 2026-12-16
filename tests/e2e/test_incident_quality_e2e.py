@@ -32,6 +32,7 @@ import pytest
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.config import get_settings
 from gflow_cli.errors import FlowAppError
+from tests.e2e._redacted_env import RedactedEnv
 
 pytestmark = [pytest.mark.e2e, pytest.mark.e2e_auth]
 
@@ -92,7 +93,9 @@ async def test_incident_bundle_diagnostic_quality(e2e_profile_dir: Path) -> None
             capture_output=True,
             text=True,
             timeout=120,
-            env={**os.environ, "PYTHONUTF8": "1", "GFLOW_CLI_HOME": str(settings.home)},
+            env=RedactedEnv(
+                {**os.environ, "PYTHONUTF8": "1", "GFLOW_CLI_HOME": str(settings.home)}
+            ),
         )
         assert contender.returncode == 11, f"expected exit 11, got {contender.returncode}"
 
@@ -170,9 +173,9 @@ async def test_a_failed_generation_bundle_is_not_hollow(e2e_profile_dir: Path) -
     profile_name = os.environ["GFLOW_CLI_E2E_PROFILE"].strip()
     before = _bundles(incidents_root)
 
-    env = {**os.environ, "PYTHONUTF8": "1", "GFLOW_CLI_HOME": str(settings.home)}
+    env = RedactedEnv({**os.environ, "PYTHONUTF8": "1", "GFLOW_CLI_HOME": str(settings.home)})
     # The real catalog (the autouse isolation points GFLOW_CLI_DB_PATH at a temp db).
-    catalog_env = {k: v for k, v in env.items() if k != "GFLOW_CLI_DB_PATH"}
+    catalog_env = RedactedEnv({k: v for k, v in env.items() if k != "GFLOW_CLI_DB_PATH"})
     listed = subprocess.run(  # noqa: S603
         [sys.executable, "-m", "gflow_cli.cli", "project", "list"]
         + ["--profile", profile_name, "--limit", "1", "--json"],
@@ -186,18 +189,26 @@ async def test_a_failed_generation_bundle_is_not_hollow(e2e_profile_dir: Path) -
     assert projects, "the catalog holds no project for this profile; run any image e2e first"
 
     # The real CLI entry point, with one selector renamed so the composer's wait misses.
+    # Renamed in every transports module holding it: #1249 split its readers across the
+    # composer's parts, and renaming it on `migrated_composer` alone let generation succeed.
     driver = (
-        "import sys; from gflow_cli.api.transports import migrated_composer as m; "
-        "m.READY_ANCHOR = '.gflow-e2e-no-such-trigger'; "
+        "import sys; import gflow_cli.api.transports.migrated_composer; "
+        "[setattr(mod, 'READY_ANCHOR', '.gflow-e2e-no-such-trigger') "
+        "for name, mod in list(sys.modules.items()) "
+        "if name.startswith('gflow_cli.api.transports') and hasattr(mod, 'READY_ANCHOR')]; "
         "from gflow_cli.cli import main; sys.argv[0] = 'gflow'; main()"
     )
+    # The kill switch keeps the run on the composer: since v0.108.0 (#1371) a t2i into an
+    # existing project goes over direct HTTP and never waits for the renamed anchor. This
+    # covers the browser route's bundle only; a direct-route failure is not graded here.
+    ui_env = RedactedEnv({**env, "GFLOW_CLI_TRANSPORT": "ui_automation"})
     result = subprocess.run(  # noqa: S603
         [sys.executable, "-c", driver, "image", "t2i", "a blue ceramic cup on oak"]
         + ["--profile", profile_name, "--project", projects[0]["project_id"]],
         capture_output=True,
         text=True,
         timeout=300,
-        env=env,
+        env=ui_env,
     )
     assert result.returncode == 23, f"exit {result.returncode}: {result.stderr[-800:]}"
 

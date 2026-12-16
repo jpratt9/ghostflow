@@ -6,6 +6,7 @@ differ only by text, in an order that is not stable across locales.
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -13,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+from gflow_cli.api.transports._mc_common import PROMO_DIALOG_CLOSE
 
 MENU_SELECTOR = '[role="menuitem"]'
 BATCHEXECUTE_URL = "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute"
@@ -25,8 +28,10 @@ class FakeItem:
         *,
         disabled: bool = False,
         on_click: Callable[[], Awaitable[None]] | None = None,
+        inner_text: str | None = None,
     ) -> None:
         self.text = text
+        self.inner_text = text if inner_text is None else inner_text  # innerText vs textContent
         self.disabled = disabled
         self.on_click = on_click
         self.clicked = False
@@ -54,8 +59,8 @@ class _Absent:
 class FakeTarget:
     """``page.locator(tile|download)`` — re-resolved on every action, like Playwright's."""
 
-    def __init__(self, *, present: bool, what: str) -> None:
-        self.present, self.what = present, what
+    def __init__(self, *, present: bool, what: str, clickable: bool = True) -> None:
+        self.present, self.what, self.clickable = present, what, clickable
 
     @property
     def first(self) -> FakeTarget:
@@ -65,8 +70,9 @@ class FakeTarget:
         if not self.present:
             raise PlaywrightTimeoutError(self.what)
 
-    async def click(self) -> None:
-        return None
+    async def click(self, **_: Any) -> None:
+        if not self.clickable:  # #1868: visible, but the click never lands
+            raise PlaywrightTimeoutError(f"{self.what}: click timed out")
 
 
 class FakeMenu:
@@ -85,12 +91,17 @@ class FakeMenu:
     async def count(self) -> int:
         return len(self.items)
 
+    async def all_inner_texts(self) -> list[str]:
+        return [i.inner_text for i in self.items]
+
 
 def fake_page(
     menu: list[FakeItem],
     *,
     tile: bool = True,
     download: bool = True,
+    tile_clickable: bool = True,
+    download_clickable: bool = True,
     captured_b64: str | None = None,
 ) -> MagicMock:
     """A page whose tile/download/menu lookups are driven by the arguments.
@@ -103,6 +114,8 @@ def fake_page(
     page.goto = AsyncMock()
     page.reload = AsyncMock()
     page.wait_for_timeout = AsyncMock()
+    page.add_locator_handler = AsyncMock()
+    page.remove_locator_handler = AsyncMock()
     handlers: list[Callable[[Any], Awaitable[None]]] = []
     page.response_handlers = handlers
 
@@ -134,10 +147,14 @@ def fake_page(
     page.wait_for_selector = AsyncMock(side_effect=_wait_for_selector)
 
     def _locator(sel: str) -> Any:
+        if sel == PROMO_DIALOG_CLOSE:  # the promo handler's target; never clicked here
+            return MagicMock()
         if "data-media-id" in sel:
-            return FakeTarget(present=tile, what="no tile")
+            return FakeTarget(present=tile, what="no tile", clickable=tile_clickable)
         if "download" in sel:
-            return FakeTarget(present=download, what="no download button")
+            return FakeTarget(
+                present=download, what="no download button", clickable=download_clickable
+            )
         assert sel == MENU_SELECTOR, sel
         return FakeMenu(menu)
 
@@ -150,4 +167,6 @@ async def emit_response(page: MagicMock, body: str, *, rpcid: str) -> None:
     res.url = f"{BATCHEXECUTE_URL}?rpcids={rpcid}"
     res.text = AsyncMock(return_value=body)
     for handler in list(page.response_handlers):
-        await handler(res)
+        pending = handler(res)  # Playwright accepts sync and async handlers
+        if inspect.isawaitable(pending):
+            await pending

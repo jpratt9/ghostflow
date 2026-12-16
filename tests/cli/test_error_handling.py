@@ -100,6 +100,7 @@ def test_cli_error_to_exit_code_and_remediation(
     result = runner.invoke(main, ["image", "t2i", "test prompt"])
     assert result.exit_code == expected_exit_code, result.output
     assert expected_in_output.lower() in result.output.lower()
+    assert "Docs: gflow docs " in result.output
 
 
 # ---- wiring smoke: all 6 wrapped _run_* helpers ----
@@ -115,10 +116,10 @@ def _make_image_file(parent: Path, name: str = "in.png") -> Path:
 def test_image_upload_wires_run_with_handlers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _patch_profile_resolution(monkeypatch, tmp_path, "gflow_cli.cli_image")
+    _patch_profile_resolution(monkeypatch, tmp_path, "gflow_cli.cli_image_upload")
     img = _make_image_file(tmp_path)
     monkeypatch.setattr(
-        "gflow_cli.cli_image._run_upload",
+        "gflow_cli.cli_image_upload._run_upload",
         _make_raiser(AuthExpiredError(detail="401", status=401, route="upload")),
     )
     runner = CliRunner()
@@ -159,6 +160,72 @@ def test_video_i2v_wires_run_with_handlers(monkeypatch: pytest.MonkeyPatch, tmp_
     runner = CliRunner()
     result = runner.invoke(main, ["video", "i2v", str(img), "make it move"])
     assert result.exit_code == 3, result.output
+
+
+@pytest.mark.parametrize("flag", ["--initial-frame", "--end-frame"])
+@pytest.mark.parametrize("kind", ["empty", "folder"])
+def test_video_i2v_frame_that_is_not_a_file_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str, kind: str
+) -> None:
+    """A frame that resolves to a folder exits 2 before the run starts, like a missing file."""
+    _patch_profile_resolution(monkeypatch, tmp_path, "gflow_cli.cli_video")
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    img = _make_image_file(tmp_path, "first_frame.png")
+    frame = "" if kind == "empty" else str(folder)
+    ran: list[object] = []
+
+    async def _record(*args: Any, **kwargs: Any) -> None:
+        ran.append(args)
+
+    monkeypatch.setattr("gflow_cli.cli_video._run_i2v", _record)
+    args = ["video", "i2v", "make it move", flag, frame]
+    if flag == "--end-frame":
+        args += ["--initial-frame", str(img)]
+    result = CliRunner().invoke(main, args)
+
+    assert result.exit_code == 2, result.output
+    assert "is not a file" in result.output
+    assert ran == []
+
+
+def test_video_i2v_empty_initial_frame_does_not_fall_back_to_the_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An explicit empty --initial-frame is refused, not replaced by the positional IMAGE."""
+    _patch_profile_resolution(monkeypatch, tmp_path, "gflow_cli.cli_video")
+    monkeypatch.chdir(tmp_path)
+    img = _make_image_file(tmp_path, "first_frame.png")
+    ran: list[object] = []
+
+    async def _record(*args: Any, **kwargs: Any) -> None:
+        ran.append(args)
+
+    monkeypatch.setattr("gflow_cli.cli_video._run_i2v", _record)
+    result = CliRunner().invoke(
+        main, ["video", "i2v", str(img), "make it move", "--initial-frame", ""]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "is not a file" in result.output
+    assert ran == []
+
+
+@pytest.mark.parametrize("flag", ["--initial-frame", "--end-frame"])
+def test_video_i2v_unresolvable_frame_path_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """A path resolve() rejects outright (here a NUL byte) exits 2, not a traceback."""
+    _patch_profile_resolution(monkeypatch, tmp_path, "gflow_cli.cli_video")
+    img = _make_image_file(tmp_path, "first_frame.png")
+    args = ["video", "i2v", "make it move", flag, "bad\x00path.png"]
+    if flag == "--end-frame":
+        args += ["--initial-frame", str(img)]
+    result = CliRunner().invoke(main, args)
+
+    assert result.exit_code == 2, result.output
+    assert "does not exist" in result.output
 
 
 def test_video_r2v_wires_run_with_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -553,17 +620,20 @@ class TestAuthLoginErrors:
         Chrome *without* them was rejected at /v3/signin/rejected in 17.5 s. The
         discriminator is `navigator.webdriver`, not the browser.
 
-        So the old assertions were pinning advice that would send a user to swap
-        browsers over a setting — a test protecting a defect. They are inverted here
-        deliberately: the disproved advice must NOT come back.
+        The message keeps naming that discriminator. It does name `--browser chrome`
+        again since #1702, for a different reason: the chrome strategy catches the
+        rejection and signs in again in a Chrome with no automation surface
+        (auth/real_chrome.py), so exit 14 reaches the user only from the internal
+        browser (auth/internal_chromium.py), where a plain re-run repeats it.
         """
         result = self._invoke_auth_login(AuthBrowserRejectedError())
         assert result.exit_code == 14, result.output
         assert "Login browser rejected" in result.output
         assert "navigator.webdriver" in result.output
-        assert "retries automatically" in result.output
-        # The disproved guidance must stay gone.
-        assert "--browser chrome" not in result.output
+        assert "not for being Chromium" in result.output
+        assert "--browser chrome" in result.output
+        # The claim that a plain re-run recovers on its own must stay gone.
+        assert "retries automatically" not in result.output
         assert "GFLOW_CLI_AUTH_BROWSER=chrome" not in result.output
         assert "Session saved" not in result.output
 
@@ -591,3 +661,87 @@ class TestAuthLoginErrors:
         assert "Unexpected error during login" in plain
         assert "gflow-cli[chain]" in plain
         assert "Session saved" not in plain
+
+
+def test_cli_json_unhandled_inside_nothing_submitted_reports_charged_no_1968(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    install_log_capture: structlog.testing.LogCapture,
+) -> None:
+    """#1968: an untyped exception inside nothing_submitted() reports charged='no' in --json."""
+    import json as json_mod
+
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    from gflow_cli.errors import nothing_submitted
+
+    _patch_profile_resolution(monkeypatch, tmp_path, "gflow_cli.cli_image")
+
+    async def _fail_presubmit(*_args: Any, **_kwargs: Any) -> None:
+        with nothing_submitted():
+            raise PlaywrightTimeoutError("Locator.click: Timeout 4000ms exceeded")
+
+    monkeypatch.setattr("gflow_cli.cli_image._run_t2i", _fail_presubmit)
+
+    runner = CliRunner()
+    result = runner.invoke(main, ["image", "t2i", "test prompt", "--json"])
+    assert result.exit_code == 1
+    payload = json_mod.loads(result.output)
+    assert payload["status"] == "fail"
+    assert payload["error"]["class"] == "UnexpectedError"
+    assert payload["error"]["charged"] == "no"
+    assert payload["error"]["next_action"] == "none"
+    assert payload["error"]["retryable"] is False
+    assert payload["error"]["exit_code"] == 1
+
+
+def test_cli_json_unhandled_inside_free_read_reports_charged_no_1968(
+    capsys: pytest.CaptureFixture[str],
+    install_log_capture: structlog.testing.LogCapture,
+) -> None:
+    """#1968: an untyped exception inside free_read() reports charged='no' in --json."""
+    import json as json_mod
+
+    from gflow_cli._cli_helpers import run_with_handlers
+    from gflow_cli.errors import free_read
+
+    async def _fail_read() -> None:
+        with free_read():
+            raise RuntimeError("untyped read boom")
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_with_handlers(_fail_read, cli_command="character list", as_json=True)
+    assert exit_info.value.code == 1
+    payload = json_mod.loads(capsys.readouterr().out)
+    assert payload["error"]["class"] == "UnexpectedError"
+    assert payload["error"]["charged"] == "no"
+    assert payload["error"]["next_action"] == "none"
+    assert payload["error"]["retryable"] is False
+
+
+@pytest.mark.parametrize("sent", [None, True], ids=["unmarked", "sent_true"])
+def test_cli_json_unhandled_when_sent_or_unmarked_reports_charged_maybe_1968(
+    capsys: pytest.CaptureFixture[str],
+    install_log_capture: structlog.testing.LogCapture,
+    sent: bool | None,
+) -> None:
+    """#1968: unmarked or sent=True untyped exceptions stay charged='maybe'."""
+    import json as json_mod
+
+    from gflow_cli._cli_helpers import run_with_handlers
+    from gflow_cli.errors import nothing_submitted
+
+    async def _fail() -> None:
+        if sent is None:
+            raise RuntimeError("unmarked boom")
+        with nothing_submitted(sent=lambda: True):
+            raise RuntimeError("post-stray-submit boom")
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_with_handlers(_fail, cli_command="video t2v", as_json=True)
+    assert exit_info.value.code == 1
+    payload = json_mod.loads(capsys.readouterr().out)
+    assert payload["error"]["class"] == "UnexpectedError"
+    assert payload["error"]["charged"] == "maybe"
+    assert payload["error"]["next_action"] == "none"
+    assert payload["error"]["retryable"] is False

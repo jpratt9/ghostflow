@@ -73,7 +73,6 @@ async def test_run_create_with_output_records_before_render(tmp_path, monkeypatc
     await cli_scene._run_create(
         profile_name="p",
         profile_dir=tmp_path,
-        headless=True,
         project_id="proj-1",
         refs=[ClipRef("wf-1", None, None)],
         output=out,
@@ -91,7 +90,6 @@ async def test_run_create_without_output_skips_concat(tmp_path, monkeypatch):
     await cli_scene._run_create(
         profile_name="p",
         profile_dir=tmp_path,
-        headless=True,
         project_id="proj-1",
         refs=[ClipRef("wf-1", None, None)],
         output=None,
@@ -198,7 +196,7 @@ def test_show_help_lists_option_descriptions():
 def test_create_help_documents_output_render():
     res = CliRunner().invoke(main, ["scene", "create", "--help"])
     assert res.exit_code == 0
-    assert "--output" in res.output and "extended" in res.output
+    assert "--out-file" in res.output and "extended" in res.output
     assert "--force" in res.output
 
 
@@ -206,9 +204,24 @@ def test_create_output_overwrite_guard(tmp_path):
     existing = tmp_path / "extended.mp4"
     existing.write_bytes(b"old")
     res = CliRunner().invoke(
-        main, ["scene", "create", "--project", "p-1", "wf-1", "--output", str(existing)]
+        main, ["scene", "create", "--project", "p-1", "wf-1", "--out-file", str(existing)]
     )
     # overwrite guard fires BEFORE any network work -> Click usage error, exit 2
     assert res.exit_code == 2
     assert "already exists" in res.output
     assert existing.read_bytes() == b"old"  # untouched
+
+
+async def test_a_failed_scene_show_read_is_an_uncharged_retry_1810(monkeypatch, tmp_path):
+    """`scene show` only reads the scene; a failure there charged nothing."""
+    from gflow_cli.errors import WireFormatError
+
+    class _Drifting(_FakeClient):
+        async def get_scene_workflows(self, scene_id, *, project_id):
+            raise WireFormatError(detail="HTTP 404 on 4xx fallthrough")
+
+    monkeypatch.setattr(cli_scene, "FlowApiClient", lambda **kw: _Drifting([], **kw))
+    with pytest.raises(WireFormatError) as exc:
+        await cli_scene._run_show(profile_dir=tmp_path, scene_id="s1", project_id="proj-1")
+    problem = exc.value.to_problem_details()
+    assert (problem["charged"], problem["next_action"]) == ("no", "retry")

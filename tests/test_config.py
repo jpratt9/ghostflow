@@ -90,9 +90,13 @@ class TestDefaults:
     def test_concurrency_defaults_to_1(self, clean_env: None) -> None:
         assert Settings().concurrency == 1
 
-    def test_home_default_is_a_real_path(self, clean_env: None) -> None:
-        # Don't assume a specific OS layout — just check it resolves to *something*.
-        h = Settings().home
+    def test_home_default_is_a_real_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Don't assume a specific OS layout — just check the real platform default
+        # resolves to *something* under gflow-cli, without reading any `.env` files.
+        for key in list(__import__("os").environ):
+            if key.startswith(("GFLOW_CLI_", "FLOW_CLI_")):
+                monkeypatch.delenv(key, raising=False)
+        h = Settings(_env_file=None).home  # pyright: ignore[reportCallIssue]
         assert isinstance(h, Path)
         assert "gflow-cli" in str(h).lower()
 
@@ -141,6 +145,46 @@ class TestEnvOverrides:
         monkeypatch.setenv("GFLOW_CLI_HEADLESS", "true")
         assert Settings().headless is True
 
+    def test_browser_visibility_defaults_auto(self, clean_env: None) -> None:
+        assert Settings().browser_visibility == "auto"
+
+    def test_headless_alias_maps_true_and_false(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GFLOW_CLI_HEADLESS", "true")
+        s_true = Settings()
+        assert s_true.browser_visibility == "headless"
+        assert s_true.headless is True
+
+        # false was the old .env.template default, so it keeps the auto default (#1371).
+        monkeypatch.setenv("GFLOW_CLI_HEADLESS", "false")
+        s_false = Settings()
+        assert s_false.browser_visibility == "auto"
+        assert s_false.headless is False
+
+    def test_explicit_visibility_wins_over_alias(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GFLOW_CLI_HEADLESS", "true")
+        monkeypatch.setenv("GFLOW_CLI_BROWSER_VISIBILITY", "headed")
+        assert Settings().browser_visibility == "headed"
+
+        monkeypatch.setenv("GFLOW_CLI_HEADLESS", "false")
+        monkeypatch.setenv("GFLOW_CLI_BROWSER_VISIBILITY", "headless")
+        assert Settings().browser_visibility == "headless"
+
+    def test_init_kwarg_visibility_sets_legacy_headless_field(self, clean_env: None) -> None:
+        s = Settings(browser_visibility="headless")  # pyright: ignore[reportArgumentType]
+        assert s.headless is True
+        s = Settings(browser_visibility="headed")  # pyright: ignore[reportArgumentType]
+        assert s.headless is False
+
+    def test_alias_resolution_does_not_mutate_its_input(self) -> None:
+        data: dict[str, object] = {"headless": "true"}
+        out = Settings._resolve_browser_visibility_alias(data)  # noqa: SLF001
+        assert data == {"headless": "true"}
+        assert out == {"headless": True, "browser_visibility": "headless"}
+
 
 class TestDerivedPaths:
     def test_profile_subdir(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -161,6 +205,12 @@ class TestLegacyEnvShim:
     the new prefix when the new var isn't set, and emits one
     `DeprecationWarning` per process listing the promoted keys.
     """
+
+    @pytest.fixture(autouse=True)
+    def _own_promoted_record(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from gflow_cli import config
+
+        monkeypatch.setattr(config, "PROMOTED_LEGACY", {})
 
     def test_legacy_var_promoted_when_new_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import warnings
@@ -252,6 +302,16 @@ class TestHomeEnvFileFallback:
     ) -> None:
         (isolated_cwd / ".env").write_text("GFLOW_CLI_AUTH_LOGIN_TIMEOUT=456\n", encoding="utf-8")
         assert Settings().auth_login_timeout == 456
+
+    def test_visibility_is_read_from_the_env_file(
+        self, clean_env: None, isolated_cwd: Path, home_with_env: Path
+    ) -> None:
+        (isolated_cwd / ".env").write_text(
+            "GFLOW_CLI_BROWSER_VISIBILITY=headless\n", encoding="utf-8"
+        )
+        s = Settings()
+        assert s.browser_visibility == "headless"
+        assert s.headless is True
 
     def test_process_env_var_beats_both_env_files(
         self,
@@ -347,6 +407,101 @@ class TestHomeResolutionCoherence:
         s = Settings()
         assert s.home == home
         assert s.auth_login_timeout == 222
+
+    def test_home_in_home_env_file_is_ignored_by_settings(
+        self,
+        clean_env: None,
+        isolated_cwd: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#1746: `<home>/.env` cannot relocate home; Settings and `_resolve_home` agree."""
+        import gflow_cli.config as config_module
+
+        default = tmp_path / "default-home"
+        moved = tmp_path / "moved-home"
+        default.mkdir()
+        moved.mkdir()
+        (default / ".env").write_text(
+            f"GFLOW_CLI_HOME={moved}\nGFLOW_CLI_AUTH_LOGIN_TIMEOUT=123\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("gflow_cli.config.paths.default_home", lambda: default)
+
+        s = Settings()
+
+        assert config_module._resolve_home() == default  # noqa: SLF001
+        assert s.home == default
+        assert s.resolved_db_path() == default / "gflow.db"
+        assert s.auth_login_timeout == 123
+
+    def test_empty_home_env_var_beats_cwd_env_file_for_resolve_home_and_settings(
+        self,
+        clean_env: None,
+        isolated_cwd: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#1746: an empty GFLOW_CLI_HOME in env beats ./.env for Settings and _resolve_home."""
+        import gflow_cli.config as config_module
+
+        default = tmp_path / "default-home"
+        moved = tmp_path / "moved-home"
+        default.mkdir()
+        moved.mkdir()
+        (isolated_cwd / ".env").write_text(f"GFLOW_CLI_HOME={moved}\n", encoding="utf-8")
+        monkeypatch.setattr("gflow_cli.config.paths.default_home", lambda: default)
+        monkeypatch.setenv("GFLOW_CLI_HOME", "")
+
+        s = Settings()
+
+        assert config_module._resolve_home() == default  # noqa: SLF001
+        assert s.home == default
+
+
+class TestEmptyPathSettings:
+    """#1746: an empty or blank path setting means 'unset', never Path('.') (CWD)."""
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_empty_db_path_means_default_under_home(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch, blank: str
+    ) -> None:
+        monkeypatch.setenv("GFLOW_CLI_DB_PATH", blank)
+        s = Settings()
+        assert s.db_path is None
+        assert s.resolved_db_path() == s.home / "gflow.db"
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_empty_output_dir_means_default(
+        self, clean_env: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank: str
+    ) -> None:
+        default_out = tmp_path / "default-output"
+        monkeypatch.setattr("gflow_cli.config.paths.default_output_dir", lambda: default_out)
+        monkeypatch.setenv("GFLOW_CLI_OUTPUT_DIR", blank)
+        s = Settings()
+        assert s.output_dir == default_out
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_empty_har_path_means_unset(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch, blank: str
+    ) -> None:
+        monkeypatch.setenv("GFLOW_CLI_HAR_PATH", blank)
+        assert Settings().har_path is None
+
+    def test_empty_path_settings_in_dotenv_mean_unset(
+        self, clean_env: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        default_out = tmp_path / "default-output"
+        monkeypatch.setattr("gflow_cli.config.paths.default_output_dir", lambda: default_out)
+        (Path.cwd() / ".env").write_text(
+            "GFLOW_CLI_DB_PATH=\nGFLOW_CLI_OUTPUT_DIR=\nGFLOW_CLI_HAR_PATH=\n",
+            encoding="utf-8",
+        )
+        s = Settings()
+        assert s.db_path is None
+        assert s.resolved_db_path() == s.home / "gflow.db"
+        assert s.output_dir == default_out
+        assert s.har_path is None
 
 
 class TestEnvFileInitKwarg:
@@ -516,16 +671,32 @@ class TestLlmSettings:
         # keyless local gateway needs no credential at all.
         assert s.llm_api_key is None
         assert s.llm_model is None
+        assert s.llm_timeout == 20.0
+        assert s.llm_max_total_seconds == 60.0
 
     def test_env_overrides(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("GFLOW_CLI_LLM_BASE_URL", "https://gw.example/v1")
         monkeypatch.setenv("GFLOW_CLI_LLM_API_KEY", "sk-abc")
         monkeypatch.setenv("GFLOW_CLI_LLM_MODEL", "openai/gpt-4o-mini")
+        monkeypatch.setenv("GFLOW_CLI_LLM_TIMEOUT", "45")
+        monkeypatch.setenv("GFLOW_CLI_LLM_MAX_TOTAL_SECONDS", "120")
         s = Settings()
         assert s.llm_base_url == "https://gw.example/v1"
         assert s.llm_api_key is not None
         assert s.llm_api_key.get_secret_value() == "sk-abc"
         assert s.llm_model == "openai/gpt-4o-mini"
+        assert s.llm_timeout == 45.0
+        assert s.llm_max_total_seconds == 120.0
+
+    @pytest.mark.parametrize("key", ["GFLOW_CLI_LLM_TIMEOUT", "GFLOW_CLI_LLM_MAX_TOTAL_SECONDS"])
+    def test_timeout_values_must_be_positive(
+        self, monkeypatch: pytest.MonkeyPatch, key: str
+    ) -> None:
+        from pydantic import ValidationError
+
+        monkeypatch.setenv(key, "0")
+        with pytest.raises(ValidationError):
+            Settings()
 
     def test_empty_base_url_falls_back_to_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("GFLOW_CLI_LLM_BASE_URL", "")
@@ -624,3 +795,81 @@ class TestRemovedGeminiKeyNotice:
         monkeypatch.setenv("GFLOW_CLI_GEMINI_API_KEY", "AIza-old")
         monkeypatch.delenv("GFLOW_CLI_LLM_API_KEY", raising=False)
         assert Settings().llm_api_key is None
+
+
+class TestGeminiTtsKey:
+    def test_dedicated_key_is_secret_and_defaults_to_none(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pydantic import SecretStr
+
+        monkeypatch.setenv("GFLOW_CLI_GEMINI_TTS_API_KEY", "gemini-secret")
+        settings = Settings()
+        assert isinstance(settings.gemini_tts_api_key, SecretStr)
+        assert settings.gemini_tts_api_key.get_secret_value() == "gemini-secret"
+        assert "gemini-secret" not in repr(settings)
+        assert settings.model_dump_json().find("gemini-secret") == -1
+
+    def test_llm_key_is_not_reused_for_gemini_tts(
+        self, clean_env: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GFLOW_CLI_LLM_API_KEY", "unrelated-secret")
+        settings = Settings()
+        assert settings.gemini_tts_api_key is None
+
+
+@pytest.mark.parametrize("module", ["cli_data", "telemetry"])
+def test_blank_db_path_env_is_unset_for_direct_env_readers(
+    module: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1746: the readers that look at the environment directly follow Settings' rule."""
+    from gflow_cli import cli_data, telemetry
+
+    monkeypatch.setenv("GFLOW_CLI_HOME", str(tmp_path))
+    monkeypatch.setenv("GFLOW_CLI_DB_PATH", "  ")
+    reset_settings()
+    read = {"cli_data": cli_data._db_path, "telemetry": telemetry._catalog_db_path}[module]
+
+    assert read() == tmp_path / "gflow.db"
+    reset_settings()
+
+
+def test_gemini_media_key_loads_and_is_masked(
+    clean_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from click.testing import CliRunner
+
+    from gflow_cli.cli import main
+    from gflow_cli.config import get_settings
+
+    monkeypatch.setenv("GFLOW_CLI_GEMINI_MEDIA_API_KEY", "AIza-media-0123456789")
+    key = get_settings().gemini_media_api_key
+    assert key is not None and key.get_secret_value() == "AIza-media-0123456789"
+
+    result = CliRunner().invoke(main, ["config", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "GFLOW_CLI_GEMINI_MEDIA_API_KEY" in result.output
+    assert "AIza-media-0123456789" not in result.output
+
+
+def test_gemini_store_defaults_true(clean_env: None) -> None:
+    from gflow_cli.config import get_settings
+
+    assert get_settings().gemini_store is True
+
+
+def test_new_key_does_not_trigger_removed_key_warning(
+    clean_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gflow_cli.config import (
+        get_settings,
+        reset_removed_gemini_key_notice,
+        warn_if_removed_gemini_key_set,
+    )
+
+    monkeypatch.setenv("GFLOW_CLI_GEMINI_MEDIA_API_KEY", "AIza-media-0123456789")
+    assert get_settings().gemini_media_api_key is not None
+    reset_removed_gemini_key_notice()
+
+    assert warn_if_removed_gemini_key_set() is False

@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import structlog
+from playwright.async_api import Error as PwError
+from playwright.async_api import TimeoutError as PwTimeout
 
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import GeneratedImage
@@ -18,7 +20,14 @@ from gflow_cli.api.image import (
     ImageRef,
     Model,
 )
-from gflow_cli.errors import FlowHostMigratedError, WireFormatError
+from gflow_cli.api.submit_policy import BrowserVisibility
+from gflow_cli.errors import (
+    EXIT_CODE_MAP,
+    FlowHostMigratedError,
+    NetworkError,
+    TransportTimeoutError,
+    WireFormatError,
+)
 from tests.api.transports._ogiz0b import submit_body
 
 MEDIA = "11111111-1111-4111-8111-111111111111"
@@ -111,7 +120,7 @@ def test_unported_image_forms_are_named_and_refused_pre_submit() -> None:
     assert _unported_image_form(_request()) is None
     assert _unported_image_form(_request(ref_paths=(local,))) is None
     assert _unported_image_form(_request(refs=(ImageRef(REFERENCE),))) == (
-        "a Flow media UUID the catalog does not record in this --project"
+        "a Flow media UUID from outside this --project (not sent over direct HTTP)"
     )
     # #723: characters attach through the `@` picker and are verified as entity chips.
     assert (
@@ -134,11 +143,12 @@ def test_unported_image_forms_are_named_and_refused_pre_submit() -> None:
 
 
 def test_every_image_aspect_flow_renders_is_offered() -> None:
-    """All five of gflow's image aspects are served on flow.google.com.
+    """All 14 of gflow's image aspects are allowed through `_unported_image_form` (#1967).
 
-    The 2026-09-08 enumeration found four radios and 3:4 was refused (exit 36). The
-    2026-09-17 re-enumeration (scripts/dev/spike_migrated_aspect_radios.py) found five:
-    ``crop_16_9, crop_landscape, crop_square, crop_portrait, crop_9_16``.
+    The 5 legacy radios (`crop_16_9`, `crop_landscape`, `crop_square`, `crop_portrait`,
+    `crop_9_16`) remain pinned in `IMAGE_ASPECT_LIGATURE_MEASURED`; the 9 additional ratios
+    are bound via Flow's aspect dropdown (and refused pre-submit with exit 11 if the account
+    only renders the 5-radio pane).
     """
     from gflow_cli.api.transports.migrated_composer import (
         IMAGE_ASPECT_LIGATURE,
@@ -146,7 +156,15 @@ def test_every_image_aspect_flow_renders_is_offered() -> None:
         _unported_image_form,
     )
 
-    assert set(Aspect) == IMAGE_ASPECT_LIGATURE_MEASURED
+    assert IMAGE_ASPECT_LIGATURE_MEASURED == frozenset(
+        {
+            Aspect.LANDSCAPE,
+            Aspect.PORTRAIT,
+            Aspect.SQUARE,
+            Aspect.LANDSCAPE_FOUR_THREE,
+            Aspect.PORTRAIT_THREE_FOUR,
+        }
+    )
     assert IMAGE_ASPECT_LIGATURE[Aspect.PORTRAIT_THREE_FOUR] == "crop_portrait"
     for aspect in Aspect:
         assert _unported_image_form(_request(aspect=aspect)) is None, aspect
@@ -180,18 +198,40 @@ def test_nano2_submit_accepts_the_beluga_token_nano_banana_2_1_sends() -> None:
     assert "NARWHAL" in problem
 
     # BELUGA is nano2's alias only: every other model still needs its own name.
-    for other in (Model.GEM_PIX_2, Model.HARBOR_SEAL):
+    for other in (Model.GEM_PIX_2, Model.HARBOR_SEAL, Model.BELUGA_THINKING_MED):
         body = submit_body(media=(REFERENCE,))
         assert _image_body_problem(body, (REFERENCE,), model=other) is not None, other
+
+    nb3_body = submit_body(media=(REFERENCE,), model="BELUGA_THINKING_MED")
+    assert _image_body_problem(nb3_body, (REFERENCE,), model=Model.BELUGA_THINKING_MED) is None
+    # BELUGA is a prefix of BELUGA_THINKING_MED: requesting nano2 must refuse NB3 bodies
+    # and prompts merely containing "BELUGA".
+    nb3_for_nano2 = _image_body_problem(nb3_body, (REFERENCE,), model=Model.NARWHAL)
+    assert nb3_for_nano2 is not None and "NARWHAL" in nb3_for_nano2
+    assert _image_body_problem("ogiZ0b BELUGA_THINKING_MED", (), model=Model.NARWHAL) is not None
+    assert _image_body_problem("ogiZ0b BELUGA", (), model=Model.NARWHAL) is None
+    # A prompt word containing "BELUGA" must not satisfy the model check when entry[5] differs.
+    decoy_prompt = submit_body(media=(REFERENCE,), model="GEM_PIX_2").replace(
+        " a prompt", " BELUGA"
+    )
+    assert _image_body_problem(decoy_prompt, (REFERENCE,), model=Model.NARWHAL) is not None
 
 
 def test_nano2_matches_exactly_one_entry_of_the_live_2_1_menu() -> None:
     from gflow_cli.api.transports.migrated_composer import IMAGE_MODEL_MENU_MATCHERS
 
     # Measured on denon82 and ffroliva, 2026-10-08 (spike_nano_banana_21_wire.py).
-    offered = ["🍌 Nano Banana Pro", "🍌 Nano Banana 2 Lite", "🍌 Nano Banana 2.1"]
+    offered = [
+        "🍌 Nano Banana Pro",
+        "🍌 Nano Banana 2 Lite",
+        "🍌 Nano Banana 2.1",
+        "🍌 Nano Banana 3",
+    ]
     matcher = IMAGE_MODEL_MENU_MATCHERS[Model.NARWHAL]
     assert [label for label in offered if matcher.matches(label)] == ["🍌 Nano Banana 2.1"]
+    nb3_matcher = IMAGE_MODEL_MENU_MATCHERS[Model.BELUGA_THINKING_MED]
+    assert [label for label in offered if nb3_matcher.matches(label)] == ["🍌 Nano Banana 3"]
+    assert not nb3_matcher.matches("🍌 Nano Banana 3 [Lower Priority]")
 
 
 def test_nano_banana_2_does_not_match_the_lite_sibling() -> None:
@@ -240,7 +280,9 @@ async def test_client_skips_legacy_mint_when_the_page_owns_image_submission(
 ) -> None:
     transport = _PageOwnedImageTransport()
     client = FlowApiClient.__new__(FlowApiClient)
+    client.profile_dir = Path("no-such-profile")
     client.transport = transport  # type: ignore[assignment]
+    client.visibility = BrowserVisibility.HEADED
     mint = AsyncMock(side_effect=AssertionError("legacy mint must not run"))
     monkeypatch.setattr(client, "_mint_recaptcha_token", mint)
 
@@ -261,7 +303,9 @@ async def test_client_keeps_legacy_mint_for_other_image_transports(
 ) -> None:
     transport = _HttpImageTransport()
     client = FlowApiClient.__new__(FlowApiClient)
+    client.profile_dir = Path("no-such-profile")
     client.transport = transport  # type: ignore[assignment]
+    client.visibility = BrowserVisibility.HEADED
     mint = AsyncMock(return_value="minted")
     monkeypatch.setattr(client, "_mint_recaptcha_token", mint)
 
@@ -292,6 +336,7 @@ async def test_client_never_resubmits_a_page_owned_image_run(
             raise PlaywrightError("No data found for resource with given identifier")
 
     client = FlowApiClient.__new__(FlowApiClient)
+    client.profile_dir = Path("no-such-profile")
     client.transport = _LostBody()  # type: ignore[assignment]
     monkeypatch.setattr(client, "_mint_recaptcha_token", AsyncMock())
 
@@ -300,6 +345,50 @@ async def test_client_never_resubmits_a_page_owned_image_run(
             project_id=PROJECT, req=_request(), recaptcha_action="imageGeneration"
         )
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        NetworkError("bearer: HTTP 503 server error"),
+        PwTimeout("Timeout 30000ms exceeded"),
+        PwError("net::ERR_CONNECTION_RESET"),
+        # What the HTTP transports raise on a hung submit (bearer.py, sapisidhash.py,
+        # evaluate_fetch.py): exit 9 / retry would invite the double spend (#1279 review).
+        TransportTimeoutError(detail="POST batchGenerateImages timed out after 60s"),
+    ],
+    ids=["5xx", "timeout", "reset", "transport-timeout"],
+)
+async def test_client_sends_an_http_image_submit_once_and_asks_to_reconcile(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException
+) -> None:
+    """#1275: the HTTP transports send the client's single-use reCAPTCHA token, and a 5xx,
+    timeout or reset can come after Flow took the job. A resend is refused for the spent
+    token or spends the daily image quota twice, so the submit goes out once."""
+    calls: list[str] = []
+
+    class _Failing(_HttpImageTransport):
+        async def generate_images(self, **kwargs: Any) -> list[GeneratedImage]:
+            calls.append(kwargs["request"].recaptcha_token)
+            raise exc
+
+    client = FlowApiClient.__new__(FlowApiClient)
+    client.profile_dir = Path("no-such-profile")
+    client.transport = _Failing()  # type: ignore[assignment]
+    monkeypatch.setattr(client, "_mint_recaptcha_token", AsyncMock(return_value="minted"))
+
+    with pytest.raises(NetworkError) as caught:
+        await client._drive_images_generation(  # noqa: SLF001
+            project_id=PROJECT, req=_request(), recaptcha_action="imageGeneration"
+        )
+    assert calls == ["minted"]
+    exit_code = next(c for cls, c in EXIT_CODE_MAP.items() if isinstance(caught.value, cls))
+    assert exit_code == 6
+    assert caught.value.charged == "maybe"
+    assert caught.value.next_action == "reconcile"
+    assert caught.value.retryable is False
+    hint = caught.value.to_problem_details()["remediation_hint"]
+    assert "check the project in flow" in hint.lower()
 
 
 async def test_migrated_image_route_dispatches_before_the_labs_driver(
@@ -340,6 +429,37 @@ async def test_migrated_image_route_dispatches_before_the_labs_driver(
     assert result == generated
     run_images.assert_awaited_once()
     assert page.url == "about:blank"
+
+
+async def test_the_migrated_image_route_hands_the_refresh_resolver_to_the_composer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#546: without the resolver, a renamed image in the project fails on this host (exit
+    32) where the labs driver heals it from the project listing."""
+    from gflow_cli.api.transports.ui_automation import UiAutomationTransport
+    from gflow_cli.config import reset_settings
+
+    monkeypatch.setenv("GFLOW_CLI_FLOW_HOST", "auto")
+    reset_settings()
+    transport = UiAutomationTransport()
+    page = MagicMock()
+    page.url = f"https://flow.google.com/project/{PROJECT}"
+
+    async def goto(url: str, **_: Any) -> None:
+        page.url = url
+
+    page.goto = goto
+    transport._page = page  # noqa: SLF001
+    transport._setup_done = True  # noqa: SLF001
+    run_images = AsyncMock(return_value=[])
+    monkeypatch.setattr("gflow_cli.api.transports.migrated_composer.run_images", run_images)
+
+    def resolver(_media_id: str) -> str | None:
+        return None
+
+    await transport.generate_images(project_id=PROJECT, request=_request(), name_resolver=resolver)
+
+    assert run_images.await_args.kwargs["name_resolver"] is resolver
 
 
 def test_ui_transport_owns_its_image_recaptcha_on_about_blank(
@@ -575,8 +695,9 @@ async def test_references_reload_past_an_intermittent_agent_only_composer(
     """An account normally on the classic composer is sometimes served the agent-only one,
     which takes no references: a reload is free, so it comes before refusing."""
     import gflow_cli.api.transports.migrated_composer as mc
+    from gflow_cli.api.transports import _mc_editor_gate
 
-    monkeypatch.setattr(mc, "AGENT_ONLY_RELOAD_WAIT_S", 0)
+    monkeypatch.setattr(_mc_editor_gate, "AGENT_ONLY_RELOAD_WAIT_S", 0)
     editor = AsyncMock(side_effect=["agent_only", "agent_only", "classic"])
     monkeypatch.setattr(mc.MigratedComposer, "ensure_editor", editor)
     # Past the composer choice is the classic path, which is covered elsewhere.
@@ -596,8 +717,9 @@ async def test_references_are_refused_when_the_agent_only_composer_stays(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import gflow_cli.api.transports.migrated_composer as mc
+    from gflow_cli.api.transports import _mc_editor_gate
 
-    monkeypatch.setattr(mc, "AGENT_ONLY_RELOAD_WAIT_S", 0)
+    monkeypatch.setattr(_mc_editor_gate, "AGENT_ONLY_RELOAD_WAIT_S", 0)
     monkeypatch.setattr(mc.MigratedComposer, "ensure_editor", AsyncMock(return_value="agent_only"))
     page = MagicMock(url="https://flow.google.com/project/p1", reload=AsyncMock())
     with pytest.raises(FlowHostMigratedError):

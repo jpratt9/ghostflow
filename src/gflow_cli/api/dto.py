@@ -9,14 +9,14 @@ KeyErrors leak.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     from gflow_cli.errors import GFlowError
 
 
-GenerationPhase = Literal["submit_attempted", "remote_started"]
+GenerationPhase = Literal["submit_attempted", "remote_started", "submit_refused"]
 
 
 @dataclass(frozen=True)
@@ -64,16 +64,44 @@ class CreditsInfo:
     def from_nzlxg(cls, payload: object) -> CreditsInfo:
         """Parse ``nzlxg``'s reply without coercing a malformed balance to zero.
 
-        ``[0]`` is the balance the account menu shows: it matched in 5/5 reads, one of
-        them after a 10-credit spend (docs/superpowers/spikes/2026-10-22-credits-balance-
+        ``[0]`` is the total the account menu lists (the sum when it shows more than one
+        balance). It matched in 5/5 reads, one of them after a 10-credit spend (
+        docs/superpowers/spikes/2026-10-22-credits-balance-
         on-nzlxg.md). ``[5]`` moved with it and is not read.
+
+        At a zero balance JSPB omits both default-zero fields: ``[0]`` and ``[5]`` arrive as
+        null (measured live, #1632). That reads as 0 only when the rest of the frame keeps its
+        measured shape (integers at ``[2]`` and ``[3]``, a list ``[6]``), so a truncated reply
+        still fails.
         """
         items = cast("list[object]", payload) if isinstance(payload, list) else []
         value = items[0] if items else None
+        if value is None and _is_zero_balance_frame(items):
+            value = 0
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             msg = "unexpected nzlxg reply shape: [0] must be a non-negative integer"
             raise ValueError(msg)
         return cls(credits=value)
+
+
+def _is_zero_balance_frame(items: list[object]) -> bool:
+    """``[None, int|None, int, int, _, None, [...]]``: the ``nzlxg`` reply at 0 credits.
+
+    JSPB omits any field equal to 0, so ``[1]`` may be null too; ``[2]`` and ``[3]`` were
+    integers on every measured frame (8 and 1 at 50 credits, 2 and 2 at 0).
+    """
+    if len(items) < 7 or items[0] is not None or items[5] is not None:
+        return False
+    return (
+        (items[1] is None or _is_int(items[1]))
+        and _is_int(items[2])
+        and _is_int(items[3])
+        and isinstance(items[6], list)
+    )
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 @dataclass(frozen=True)
@@ -82,6 +110,23 @@ class ProjectInfo:
 
     project_id: str
     title: str
+    title_unconfirmed: bool = field(default=False, repr=False, compare=False)
+
+    def title_warnings(self) -> list[dict[str, str]]:
+        """#1784: the result warning for a project Flow saved under another title, else none."""
+        if not self.title_unconfirmed:
+            return []
+        return [
+            {
+                "type": "project_title_unconfirmed",
+                "project_id": self.project_id,
+                "saved_title": self.title,
+                "message": (
+                    "Flow did not confirm the requested title; "
+                    f"the project is saved as {self.title!r}."
+                ),
+            }
+        ]
 
     @classmethod
     def from_create_response(cls, data: dict[str, Any]) -> ProjectInfo:
@@ -197,6 +242,20 @@ class GeneratedImage:
     # is the searchable label the media picker shows — recorded so a generated
     # image can be referenced by name later. Original find by @C1ph3r404 (#253).
     display_name: str | None = None
+    # The transport that produced this image ("direct_http"); None = the default UI path.
+    # Recorded into the asset's metadata_json and the weekly telemetry, never sent.
+    transport: str | None = None
+    # The browser's visibility ("headless" / "headed") and whether a submit Flow refused
+    # was retried, as the generation surface observed them; recorded and in ``--json``.
+    visibility: str | None = None
+    retried: bool = False
+
+    @property
+    def route(self) -> str:
+        """``"api"`` from an API provider, ``"direct"`` over direct HTTP, else ``"ui"``."""
+        if self.transport == "gemini_api":
+            return "api"
+        return "direct" if self.transport == "direct_http" else "ui"
 
     @property
     def is_signed_url(self) -> bool:

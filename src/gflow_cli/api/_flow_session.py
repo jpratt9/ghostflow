@@ -17,7 +17,10 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import structlog
 from playwright.async_api import BrowserContext, Page, Playwright
 
-from gflow_cli.api._retry import parse_retry_after, post_with_retry
+from gflow_cli.api._engine import retryable_engine_errors
+from gflow_cli.api._retry import MAX_ATTEMPTS, parse_retry_after, post_with_retry
+from gflow_cli.api.generation_route import Route, plan_visibility
+from gflow_cli.api.submit_policy import BrowserVisibility
 from gflow_cli.api.transports.base import (
     FlowTransportStrategy,
 )
@@ -29,11 +32,13 @@ from gflow_cli.errors import (
     AuthMissingError,
     BrowserSessionClosedError,
     ContentPolicyError,
+    GFlowError,
     NetworkError,
     RateLimitError,
     WafRejectionError,
     WireFormatError,
     classify_content_safety,
+    is_marked_uncharged,
 )
 from gflow_cli.profile_lease import ProfileLease
 from gflow_cli.redaction import redact_sensitive_text
@@ -103,6 +108,15 @@ def _parse_iso_to_epoch(value: object) -> float:
         except ValueError:
             pass
     return time.time() + 3300.0
+
+
+def write_target(settings: Settings, out_path: Path) -> AnyPath:
+    """``out_path``, or its key under the configured cloud ``storage_uri``."""
+    if settings.storage_uri:
+        key = _storage_key_from_path(out_path, settings.output_dir)
+        return storage_path(settings.storage_uri, settings.output_dir, key)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    return out_path
 
 
 def _storage_key_from_path(out_path: Path, output_dir: Path) -> str:
@@ -228,17 +242,15 @@ def _labs_rpc_retired_hint(body_text: str, *, route: str) -> str | None:
     """
     if _LABS_RPC_RETIRED_MARKER not in body_text.lower():
         return None
-    # Deliberately suggests no setting. GFLOW_CLI_FLOW_HOST=flow.google.com was
-    # MEASURED not to help (2026-09-20, denon82, `character list`): the same 404
-    # comes back, because this read has no migrated arm to route to. Naming it
-    # here would repeat the mistake this hint exists to fix — advice nothing
-    # measured, on the field a user checks to find out what to do next.
+    # Deliberately suggests no setting: `character list` and `show` already fall back
+    # to flow.google.com on `auto`, while callers that still require this labs route
+    # cannot be rescued by changing the host setting (#875, #987).
     return (
         f"Flow has retired this labs route ({route}) — the request payload is fine, "
         f"there is no prompt to simplify, and there is no bug to file. Flow has moved "
-        f"to flow.google.com, and gflow has not ported this read to that frontend yet, "
-        f"so the command has no working path today. Track "
-        f"https://github.com/ffroliva/gflow-cli/issues/639 for the port."
+        f"to flow.google.com; `gflow character list` and `show` read from that frontend "
+        f"automatically, while callers that still require this labs route are tracked on "
+        f"https://github.com/ffroliva/gflow-cli/issues/639."
     )
 
 
@@ -308,15 +320,35 @@ def _raise_for_non_retryable(resp: Any, body_text: str, *, route: str) -> None:
             )
     if 400 <= resp.status < 500:
         detail = sanitized_msg if sanitized_msg else f"HTTP {resp.status} on 4xx fallthrough"
+        retired_hint = _labs_rpc_retired_hint(body_text, route=route)
+        # A retired route did nothing, and no caller action revives it (#1810). None
+        # keeps the class defaults for every other 4xx (#875).
+        retired = retired_hint is not None
         raise WireFormatError(
             detail=detail,
             status=resp.status,
             instance=instance,
             route=route,
-            # None keeps the class default for every other 4xx (#875).
-            remediation_hint=_labs_rpc_retired_hint(body_text, route=route),
+            remediation_hint=retired_hint,
             discovery=_build_wire_format_discovery(resp, body_text, route),
+            charged="no" if retired else None,
+            next_action="none" if retired else None,
         )
+
+
+def _billed_not_resent(cause: str, route: str, status: int | None = None) -> NetworkError:
+    """A billed POST failed after it may have reached Flow: reconcile, never resend."""
+    return NetworkError(
+        detail=f"{cause}; not resent",
+        status=status,
+        route=route,
+        next_action="reconcile",
+        remediation_hint=(
+            "Flow may have accepted this billed request before the error, "
+            "so gflow did not resend it. Check the project in Flow for the "
+            "new clip or image before running the command again."
+        ),
+    )
 
 
 def _redact_for_log(body_str: str) -> str:
@@ -376,6 +408,26 @@ def _redact_in_client_context(client_context: Any) -> None:
             recaptcha_dict["token"] = "<redacted>"  # noqa: S105 - not a password: a redaction marker or a JS snippet name
 
 
+class RelaunchFailed(BrowserSessionClosedError):  # noqa: N818 — per plan naming
+    """Raised when relaunching the browser process under a held lease fails.
+
+    Leaves the lease held and the client unusable. Nothing is sent by a relaunch, so it is
+    never charged. The retry loop raises it as itself, after a refusal or before a UI
+    fallback, naming any earlier refusal in its detail. Exit 15
+    through the ``BrowserSessionClosedError`` entry: this client's browser is gone, and a
+    new run (a new client) is the remedy.
+    """
+
+    problem_type = "https://gflow-cli.dev/errors/relaunch-failed"
+    charged = "no"
+    next_action = "retry"
+    title = "Browser relaunch failed"
+    _default_remediation = (
+        "Nothing was charged. Close other Chrome windows using this profile and run the "
+        "command again; if it keeps failing, run `gflow doctor`."
+    )
+
+
 class FlowSession:
     """Session state and primitives every surface uses: page pool, recorder hooks, incidents,
     access token, JSON verbs, retry.
@@ -385,13 +437,24 @@ class FlowSession:
         self,
         profile_dir: Path,
         *,
-        headless: bool = False,
+        visibility: BrowserVisibility | None = None,
         settings: Settings | None = None,
         transport: FlowTransportStrategy | str | None = None,
         out_dir: Path | None = None,
+        measured_ui_surface: bool = False,
     ) -> None:
         self.profile_dir = profile_dir
-        self.headless = headless
+        # The caller launched a measured headless UI surface (#1554): a video's UI fallback
+        # keeps that browser instead of relaunching headed.
+        self.measured_ui_surface = measured_ui_surface
+        self._unusable: bool = False
+        # Serialises relaunch(); the gate is cleared while one runs so _checkout_page
+        # waits for the new pool instead of blocking on the old, drained queue.
+        self._relaunch_lock = asyncio.Lock()
+        self._relaunch_gate = asyncio.Event()
+        self._relaunch_gate.set()
+        # Counts completed relaunches, so concurrent refusals on one client cost one.
+        self.relaunch_generation = 0
         # Optional directory for debug screenshots when a generation step
         # fails on a selector. Propagated to the transport (see __aenter__)
         # so long-lived workers can diagnose a "Could not find ... CTA"
@@ -401,6 +464,14 @@ class FlowSession:
         # construction time, which is fine for production but lets tests
         # opt out by supplying a fully built settings object.
         self.settings = settings if settings is not None else Settings()
+        # None is the UI path: headed under ``auto``, an explicit setting wins. Generation
+        # callers pass the visibility their planned routes need (``client_visibility``).
+        self.visibility = (
+            visibility
+            if visibility is not None
+            else plan_visibility(self.settings.browser_visibility, (Route.UI,))
+        )
+        self.headless = self.visibility == BrowserVisibility.HEADLESS
         # Transport lifecycle ownership (spec § 4.3):
         # - pre-initialized instance → caller owns (no setup/teardown invoked)
         # - str/None → client owns (resolves via make_transport, calls setup/teardown)
@@ -433,16 +504,15 @@ class FlowSession:
         # contention can produce a metadata-only incident without Chrome.
         self._recorder: IncidentRecorder | None = None
         self._recorder_handlers: list[tuple[Any, str, Any]] = []
-        # Per-worker Page pool (Phase 4 T2). All Pages live inside ONE
+        # Per-worker Page pool. All Pages live inside ONE
         # persistent BrowserContext and therefore SHARE cookies + auth state
         # at the Context level — this is intentional and matches Playwright's
         # per-worker-Page recommendation. If per-user isolation is ever
         # needed, separate Contexts (one per user) would be required.
         self._pages: list[Page] = []
         self._page_queue: asyncio.Queue[Page] | None = None
-        # Back-compat: existing callers in this module still reach for
-        # ``self._page``. T3 rewires them to ``_checkout_page()`` /
-        # ``_checkin_page()`` and this alias goes away.
+        # The first pool Page. Code across the surfaces still reads ``self._page``
+        # directly rather than ``_checkout_page()`` / ``_checkin_page()``.
         self._page: Page | None = None
         # issue #222: Flow cookies read from the profile BEFORE the headed
         # generation context launches, used to seed that context if it cannot
@@ -559,7 +629,12 @@ class FlowSession:
         self._recorder_handlers.clear()
 
     async def _capture_incident(
-        self, exc: BaseException, *, phase: str, route: str | None = None
+        self,
+        exc: BaseException,
+        *,
+        phase: str,
+        route: str | None = None,
+        page: Any = None,
     ) -> None:
         """Stage a private incident bundle while the page is still alive.
 
@@ -570,7 +645,8 @@ class FlowSession:
         rec = self._recorder
         if rec is None:
             return
-        ref = await rec.capture_failure(exc, page=self._page, phase=phase, route=route)
+        target_page = self._page if page is None else page
+        ref = await rec.capture_failure(exc, page=target_page, phase=phase, route=route)
         if ref is not None and getattr(exc, "incident_ref", None) is None:
             try:
                 exc.incident_ref = ref  # type: ignore[attr-defined]
@@ -578,11 +654,59 @@ class FlowSession:
                 pass
 
     async def _raise_with_incident(self, e: Exception, *, phase: str) -> NoReturn:
-        """Shared failure boundary for client entry points: map a closed
-        Playwright target to the typed retryable error, stage the incident
-        bundle while the page is alive, and re-raise (design §6.2 step 5)."""
-        if _is_target_closed(e):
-            wrapped = BrowserSessionClosedError()
+        """Normalize raw failures carrying accepted media and closed-target errors,
+        then stage the incident bundle and raise (design §6.2 step 5)."""
+        raw_ids: object = getattr(e, "completed_media_ids", None)
+        has_ids = bool(raw_ids)
+        media_ids = (
+            [
+                media_id
+                for media_id in cast("list[object] | tuple[object, ...]", raw_ids)
+                if isinstance(media_id, str) and media_id and not any(map(str.isspace, media_id))
+            ]
+            if isinstance(raw_ids, (list, tuple))
+            else []
+        )
+        if media_ids and not isinstance(e, GFlowError):
+            # Never BrowserSessionClosedError, even for a closed page: library callers recreate
+            # the client and retry on that class, which would resubmit an accepted video.
+            wrapped = GFlowError(
+                detail=(
+                    "Flow accepted the video submission before result collection failed "
+                    f"(media ids: {', '.join(media_ids)})."
+                ),
+                remediation_hint=(
+                    "Check the accepted media in Flow before resubmitting. Use "
+                    "`gflow data download <media_id>` for a finished, catalogued clip."
+                ),
+                charged="maybe",
+                retryable=False,
+                next_action="reconcile",
+            )
+            wrapped.completed_media_ids = media_ids
+            quote: object = getattr(e, "quoted_credits", None)
+            if type(quote) is int:
+                setattr(wrapped, "quoted_credits", quote)  # noqa: B010
+            # The recorder classifies and fingerprints the exception that actually failed.
+            await self._capture_incident(e, phase=phase)
+            ref = getattr(e, "incident_ref", None)
+            if ref is not None:
+                wrapped.incident_ref = ref
+            raise wrapped from e
+
+        # Keep evidence of a possible charge even when the caller must reauthenticate
+        # or fix its input, and keep a reconcile (by instance or by class): reporting a
+        # retryable close here could repeat a billed submit (#1274). Any truthy ids count,
+        # even when none survives the filter above: the guard fails closed.
+        has_submit_evidence = (
+            has_ids
+            or getattr(e, "next_action", None) == "reconcile"
+            or (getattr(e, "retryable", None) is False and getattr(e, "charged", "no") != "no")
+        )
+        if _is_target_closed(e) and not has_submit_evidence:
+            wrapped = BrowserSessionClosedError(
+                charged="no" if is_marked_uncharged(e) else None,
+            )
             await self._capture_incident(wrapped, phase=phase)
             raise wrapped from e
         await self._capture_incident(e, phase=phase)
@@ -601,9 +725,13 @@ class FlowSession:
         having to populate the queue. Production code always enters via
         ``async with`` which initializes the queue.
         """
+        if self._page_queue is None and self._page is not None:
+            return self._page
+        # A relaunch resets queue and page together, so it always reaches this gate.
+        await self._relaunch_gate.wait()
+        if self._unusable:
+            raise RelaunchFailed("FlowApiClient is unusable after a failed browser relaunch")
         if self._page_queue is None:
-            if self._page is not None:
-                return self._page
             msg = "FlowApiClient not entered — use `async with`"
             raise RuntimeError(msg)
         return await self._page_queue.get()
@@ -755,19 +883,23 @@ class FlowSession:
         *,
         route: str,
         is_aisandbox: bool,
+        billed: bool = False,
     ) -> Any:
         """Run ``attempt`` under the retry policy; on an aisandbox 401, re-fetch
         the access token once and retry, then raise ``AisandboxAuthError``.
 
+        ``billed`` (#1260): one attempt on a 5xx/429. The 401 resend stays, because a
+        401 is refused at auth, before anything is billed.
+
         Shared by ``_post_json`` and ``_patch_json`` so the auth-refresh policy
         lives in one place.
         """
-        resp = await self._run_with_retry(attempt, route=route)
+        resp = await self._run_with_retry(attempt, route=route, billed=billed)
         if is_aisandbox and resp.status == 401:
             # Token may have expired mid-session — re-fetch once and retry.
             self._access_token = None
             await self._ensure_access_token()
-            resp = await self._run_with_retry(attempt, route=route)
+            resp = await self._run_with_retry(attempt, route=route, billed=billed)
             if resp.status == 401:
                 # #803: the token was minted and then refused, so the Google
                 # sign-in is the one thing here that demonstrably works. Name
@@ -796,8 +928,15 @@ class FlowSession:
         *,
         content_type: str = _AISANDBOX_CONTENT_TYPE,
         route_name: str | None = None,
+        billed: bool = False,
     ) -> Any:
         """POST a JSON body with retry + typed-error classification.
+
+        ``billed=True`` for a POST that spends credits with a single-use reCAPTCHA
+        token in its body (#1260): it is sent once. A 5xx, or a timeout / reset /
+        closed browser on the POST itself (#1274), can arrive after Flow took the
+        job, so it raises ``NetworkError`` with ``next_action="reconcile"``. An
+        engine error before the POST (e.g. the token fetch) surfaces unchanged.
 
         aisandbox-pa requires text/plain content-type (not application/json)
         — see samples/captured/*.json. The tRPC host on labs.google accepts
@@ -828,11 +967,23 @@ class FlowSession:
                         url=url,
                         headers=_redact_headers_for_log(headers),
                     )
-                return await page.request.post(url, data=body_str, headers=headers)
+                try:
+                    return await page.request.post(url, data=body_str, headers=headers)
+                except retryable_engine_errors() as exc:
+                    if not billed:
+                        raise
+                    # A timeout or reset on the POST can come after Flow took the job
+                    # (#1274). First line only: keeps Playwright's call log out.
+                    cause = str(exc).partition("\n")[0]
+                    raise _billed_not_resent(
+                        f"{type(exc).__name__} on a billed request ({cause})", route
+                    ) from exc
             finally:
                 self._checkin_page(page)
 
-        resp = await self._run_with_aisandbox_retry(attempt, route=route, is_aisandbox=is_aisandbox)
+        resp = await self._run_with_aisandbox_retry(
+            attempt, route=route, is_aisandbox=is_aisandbox, billed=billed
+        )
         text = await resp.text()
         _raise_for_non_retryable(resp, text, route=route)
         try:
@@ -921,7 +1072,7 @@ class FlowSession:
                 discovery=_build_wire_format_discovery(resp, text, route),
             ) from e
 
-    async def _run_with_retry(self, attempt: Any, *, route: str) -> Any:
+    async def _run_with_retry(self, attempt: Any, *, route: str, billed: bool = False) -> Any:
         """Execute ``attempt()`` under the tenacity retry policy.
 
         Inside the retry block we ONLY classify retryable failures
@@ -929,9 +1080,13 @@ class FlowSession:
         Non-retryable 4xx fallthrough is classified outside this helper via
         ``_raise_for_non_retryable`` to keep retry-vs-classify concerns
         separate.
+
+        ``billed=True`` (#1260) makes one attempt, and a 5xx raises the reconcile
+        ``NetworkError``. Engine errors (timeout, reset) pass through unchanged here:
+        only ``_post_json`` knows whether the POST itself was sent (#1274).
         """
         response: Any = None
-        async for retrying in post_with_retry():
+        async for retrying in post_with_retry(max_attempts=1 if billed else MAX_ATTEMPTS):
             with retrying:
                 response = await attempt()
                 if response.status == 429:
@@ -942,6 +1097,12 @@ class FlowSession:
                         route=route,
                     )
                 if response.status >= 500:
+                    if billed:
+                        # Flow may have taken the job before failing; resending the
+                        # same single-use token would re-bill or be refused (#1260).
+                        raise _billed_not_resent(
+                            f"HTTP {response.status} on a billed request", route, response.status
+                        )
                     raise NetworkError(
                         detail=f"HTTP {response.status}",
                         status=response.status,
@@ -952,9 +1113,4 @@ class FlowSession:
 
     def _write_target(self, out_path: Path) -> AnyPath:
         """``out_path``, or its key under the configured cloud ``storage_uri``."""
-        storage_uri = self.settings.storage_uri
-        if storage_uri:
-            key = _storage_key_from_path(out_path, self.settings.output_dir)
-            return storage_path(storage_uri, self.settings.output_dir, key)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        return out_path
+        return write_target(self.settings, out_path)

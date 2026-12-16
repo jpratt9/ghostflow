@@ -37,6 +37,17 @@ def test_v1_round_trip_preserves_top_level_fields() -> None:
     assert encode_payload("t2i", decode_payload("t2i", payload)) == payload
 
 
+@pytest.mark.parametrize("ratio", ["4:5", "21:9", "3:2", "8:1", "1:8"])
+def test_image_payload_round_trips_additional_dropdown_aspects(ratio: str) -> None:
+    from gflow_cli.api.image import Aspect
+
+    payload = {"schema_version": 1, "prompt": "product shot", "aspect": ratio, "count": 1}
+    decoded = decode_payload("t2i", payload)
+    assert isinstance(decoded.request, GenerateImageRequest)
+    assert decoded.request.aspect is Aspect.from_cli(ratio)
+    assert encode_payload("t2i", decoded) == payload
+
+
 def test_v0_payload_upgrades_to_v1_on_encode() -> None:
     """A legacy payload with no version key encodes at the CURRENT version —
     this is the behaviour new enqueue sites rely on to stamp schema_version."""
@@ -52,6 +63,18 @@ def test_video_payload_decodes_to_typed_request() -> None:
     assert decoded.schema_version == 0
     assert isinstance(decoded.request, GenerateVideoRequest)
     assert decoded.request.prompt == "a river flows"
+
+
+def test_video_payload_round_trips_max_credits() -> None:
+    decoded = decode_payload("t2v", {"prompt": "cat", "max_credits": 12})
+    assert isinstance(decoded.request, GenerateVideoRequest)
+    assert decoded.request.max_credits == 12
+
+
+@pytest.mark.parametrize("value", [True, "12", -1])
+def test_video_payload_rejects_invalid_max_credits(value: object) -> None:
+    with pytest.raises(QueueSchemaError):
+        decode_payload("t2v", {"prompt": "cat", "max_credits": value})
 
 
 def test_i2v_uuid_picker_metadata_decodes_to_typed_request() -> None:
@@ -145,3 +168,64 @@ def test_unknown_version_error_is_stable_rfc9457_shape() -> None:
     assert problem["type"] == "https://gflow-cli.dev/errors/queue-schema"
     assert problem["title"]
     assert EXIT_CODE_MAP[QueueSchemaError] == 30
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"aspect": 16},
+        {"source_media_id": 7},
+        {"source_video": ["a.mp4"]},
+        {"duration": "5"},
+        {"duration": True},
+        {"max_credits": 1.5},
+        {"reference_images": "ref.png"},
+        {"reference_images": [3]},
+        {"project_id": 1},
+        {"output_file": {"p": 1}},
+    ],
+    ids=lambda d: next(iter(d)),
+)
+def test_an_extend_payload_with_a_wrong_type_is_a_queue_schema_error(
+    bad: dict[str, object],
+) -> None:
+    """Exit 30 at decode, never an AttributeError deep in the worker."""
+    payload = {"prompt": "go", "source_video": "clip.mp4", **bad}
+    if "source_media_id" in bad:
+        payload.pop("source_video")
+    with pytest.raises(QueueSchemaError) as caught:
+        decode_payload("extend", payload)
+    assert EXIT_CODE_MAP[QueueSchemaError] == 30
+    assert "extend payload rejected" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("task_type", "payload"),
+    [
+        ("t2i", {"prompt": "sunrise"}),
+        ("t2v", {"prompt": "a river flows"}),
+        ("extend", {"prompt": "go", "source_video": "clip.mp4"}),
+    ],
+    ids=["image", "video", "extend"],
+)
+@pytest.mark.parametrize("value", ["auto", "headless", "headed"])
+def test_browser_visibility_round_trips_through_codec(
+    task_type: str, payload: dict[str, object], value: str
+) -> None:
+    """SCENARIO row 31: the MCP twin's ``browser_visibility`` survives the queue."""
+    from gflow_cli.api.submit_policy import VisibilitySetting
+
+    queued = {**payload, "browser_visibility": value}
+    decoded = decode_payload(task_type, queued)
+    assert decoded.browser_visibility == VisibilitySetting(value)
+    assert encode_payload(task_type, decoded)["browser_visibility"] == value
+
+
+def test_absent_browser_visibility_decodes_as_none() -> None:
+    assert decode_payload("t2i", {"prompt": "sunrise"}).browser_visibility is None
+
+
+@pytest.mark.parametrize("value", ["visible", 1, True])
+def test_unknown_browser_visibility_is_a_queue_schema_error(value: object) -> None:
+    with pytest.raises(QueueSchemaError):
+        decode_payload("t2v", {"prompt": "cat", "browser_visibility": value})

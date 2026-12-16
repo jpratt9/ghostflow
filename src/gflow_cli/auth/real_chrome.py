@@ -10,6 +10,7 @@ import structlog
 from rich.console import Console
 
 from gflow_cli.browser_manager import (
+    configured_browser_binary,
     is_playwright_chrome_channel_available,
     profile_in_use_error,
 )
@@ -19,6 +20,7 @@ from gflow_cli.errors import (
     AuthLoginTimeoutError,
     AuthMissingError,
     IdentityRecheckPendingError,
+    ProfileLockedError,
     SecurityError,
 )
 from gflow_cli.profile_lease import ProfileLease
@@ -27,9 +29,10 @@ from .base import AuthStrategy
 from .internal_chromium import (
     UNVERIFIED_HINT,
     UNVERIFIED_MESSAGE,
+    open_sign_in_page,
     poll_session_until_authenticated,
 )
-from .verification import record_account, verify_flow_profile
+from .verification import FlowSessionOutcome, record_account, verify_flow_profile
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -59,7 +62,7 @@ def _build_chrome_args(
     chrome_exe: str, profile_dir: Path, headless: bool, proxy: str | None = None
 ) -> list[str]:
     """Build the Chrome command-line argument list for passive-capture login."""
-    args = [
+    args: list[str] = [
         chrome_exe,
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
@@ -67,6 +70,9 @@ def _build_chrome_args(
         "--window-size=1920,1080",  # match the generation viewport (#315 consistency)
         "--window-position=0,0",  # a saved off-screen position would hide the sign-in
         "--password-store=basic",
+        # #1787: --password-store=basic is Linux-only; macOS needs --use-mock-keychain to
+        # match Playwright's default switches and avoid reading/wiping real Keychain cookies.
+        *(["--use-mock-keychain"] if sys.platform == "darwin" else []),
         # #1140: Chrome's close waits on this feature's startup task, which can never
         # answer. No Playwright here, so no driver list for a lone switch to clobber.
         "--disable-features=CloudSyncedFolderChecker",
@@ -193,7 +199,15 @@ async def _await_chrome_close(proc: asyncio.subprocess.Process, timeout_seconds:
 
 
 def find_chrome_executable() -> str | None:
-    """Find the system Google Chrome executable path."""
+    """Find the browser to sign in with: ``CHROME_BINARY`` first, then the platform paths.
+
+    The override comes first because ``channel="chrome"`` — the other way gflow names a
+    browser — resolves to Google Chrome alone, so a Chromium, Helium, Brave or Vivaldi user
+    had no way to point sign-in at the browser they actually use.
+    """
+    configured = configured_browser_binary()
+    if configured is not None:
+        return configured
     if sys.platform == "win32":
         paths = [
             os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
@@ -264,8 +278,13 @@ class RealChromeStrategy(AuthStrategy):
         # `--headless=new` branch that predates this change, so routing there is both the
         # measured option and the smaller one. Not reachable from the CLI today
         # (`auth login` exposes no --headless); this guards library callers.
-        if headless or not is_playwright_chrome_channel_available():
-            fallback_reason = "headless" if headless else "channel_unavailable"
+        if headless:
+            fallback_reason = "headless"
+        elif configured_browser_binary() is None and not is_playwright_chrome_channel_available():
+            # A configured binary needs no channel: `executable_path` selects it directly, so
+            # the owned path (which closes the window itself and polls the session) stays
+            # available on a machine that has no Google Chrome at all.
+            fallback_reason = "channel_unavailable"
         else:
             try:
                 fallback_reason = await self._login_owned_browser(profile_dir, headless)
@@ -316,6 +335,8 @@ class RealChromeStrategy(AuthStrategy):
         from gflow_cli.api.stealth_chrome import StealthChrome
 
         from .strategies import async_playwright
+
+        configured = configured_browser_binary()
 
         # Unwind order is pw -> lease, so the driver is stopped (and Chrome with
         # it) before the profile is freed for the next holder (D3).
@@ -387,7 +408,7 @@ class RealChromeStrategy(AuthStrategy):
         window and hand the decision to ``verify_flow_profile``.
         """
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-        await page.goto(GEMINI_URL, wait_until="domcontentloaded", timeout=60_000)
+        await open_sign_in_page(page)
         await _warn_if_webdriver_exposed(page, self.name)
 
         started = asyncio.get_running_loop().time()
@@ -474,6 +495,10 @@ class RealChromeStrategy(AuthStrategy):
         marker_preexisted = marker.exists()
         marker.write_text("chrome", encoding="utf-8")
         verified = False
+        # #1400: the check could not run (the cookie read failed, or the profile is
+        # held). That is no evidence of a missing session, and a rollback here sent
+        # later commands to the bundled Chromium (ProfileEngineDowngradeError).
+        unchecked = False
         # Bound before the `try` so the `finally` can log it even when an
         # interrupt cuts the probe short and `status` never gets assigned.
         outcome: str | None = None
@@ -481,12 +506,16 @@ class RealChromeStrategy(AuthStrategy):
             status = await verify_flow_profile(profile_dir, source=self.name)
             verified = status.authenticated
             outcome = status.outcome.value
+            unchecked = status.outcome is FlowSessionOutcome.PROFILE_UNAVAILABLE
+        except ProfileLockedError:
+            unchecked = True
+            raise
         finally:
             # `finally` (not `except`) so an interrupt — KeyboardInterrupt /
             # asyncio.CancelledError, both BaseException — also rolls back a
             # speculative write and never leaves an unverified profile claiming
             # the chrome strategy.
-            if not verified and not marker_preexisted:
+            if not verified and not marker_preexisted and not unchecked:
                 marker.unlink(missing_ok=True)
                 # #644: this rollback flips channel_for_profile away from
                 # 'chrome', silently downgrading generation to bundled

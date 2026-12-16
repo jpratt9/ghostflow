@@ -26,7 +26,7 @@ def test_plugin_manifest_packages_canonical_skills_under_gflow_namespace() -> No
     assert manifest["name"] == "gflow"
     assert manifest["version"] == project["version"]
     # Was `./skills/`, which shipped all eighteen skills — `release`, `check`,
-    # `pr-council-review`, `doc-review` included — to every Codex user. Those drive
+    # `pr-council-review`, `sonar`, `doc-review` included — to every Codex user. Those drive
     # *this* repo's development lifecycle; an agent that reads `release/SKILL.md` will try to
     # cut a release of whatever project it is pointed at. The manifest now points at the
     # curated two-skill payload, generated from `skills/` and drift-gated in CI.

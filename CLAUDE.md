@@ -27,9 +27,11 @@ it yet" is not a reachable state.
 ## On every session start
 
 1. Read **[docs/INDEX.md](docs/INDEX.md)** — routing layer for all project docs and
-   commands. Deliberately *not* imported: at ~47 KB it is a lookup table, not a rule set,
+   commands. Deliberately *not* imported: at ~95 KB it is a lookup table, not a rule set,
    and AGENTS.md points into it. Read it when you need to find a doc.
 2. Pull deeper context on demand:
+   - Handed an issue number, a PR number or a feature to build → `/gflow:workflow <N | request>`
+     (the entry point: validity gate, lane pick, then the phase skills in order up to a reviewed PR)
    - Current task / where we left off → `/gflow:status`
    - Starting a new feature → `/gflow:predict` → `/gflow:scenario` → `/gflow:plan <feature>`
    - Touching auth or reCAPTCHA → `/gflow:known-issues`
@@ -49,7 +51,7 @@ it yet" is not a reachable state.
   the supported path. (This bullet previously claimed they were "auto-discoverable", which
   is false and sends agents into a failing tool call.)
 - Auto-memory at `~/.claude/projects/C--development-github-gflow-cli/memory/MEMORY.md` carries cross-session feedback and project state.
-- **Worktrees:** the native `EnterWorktree` tool branches from `origin/master`, the default and only long-lived branch, and feature work merges back into `master`. After entering a fresh worktree, rename the auto-created `worktree-*` branch with `git branch -m <type>/<name>`. On Windows, worktree removal can fail on a file lock (the worktree's `.venv`); `git worktree prune` + manual delete later is fine.
+- **Worktrees:** the native `EnterWorktree` tool branches from `origin/main` (the default branch). Feature work integrates via `develop` — after entering a fresh worktree, immediately `git switch -c <type>/<name> origin/develop` and delete the auto-created `worktree-*` branch. On Windows, worktree removal can fail on a file lock (the worktree's `.venv`); `git worktree prune` + manual delete later is fine.
 
 ## MCP GitHub tool — PR body rule (non-negotiable)
 

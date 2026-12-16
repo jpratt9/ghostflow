@@ -116,7 +116,7 @@ This branch now contains all of `develop` (⊇ `main`) plus your release prep. A
 release prep commits live here; the PR into `main` (step 14) carries the full
 integration history forward.
 
-**6. Bump the shared release version — SEVEN sites, and no single gate sees them all.**
+**6. Bump the shared release version — EIGHT sites, and no single gate sees them all.**
 
 This is the canonical list. It is the only one that spans all three gates; the previous
 version of this step named four sites, `check_repo_hygiene.py`'s docstring named three,
@@ -132,6 +132,7 @@ failure mid-release (#839). **If you add a version site, add it here.**
 | 5 | `server.json` `.version` **and** `.packages[*].version` (twice) | same |
 | 6 | `plugins/gflow/.claude-plugin/plugin.json` `"version"` | `tests/test_plugin_manifests.py::test_plugin_version_tracks_pyproject` |
 | 7 | `docker/Dockerfile` `ARG GFLOW_VERSION` | `tests/test_dockerfile_version_pin.py` |
+| 8 | `lhm.plugin.json` `"version"` (LobeHub marketplace manifest) | nothing yet: it stayed at 0.99.0 for three releases |
 
 `server.json` is the one that bites quietly: it is the MCP Registry's copy of our
 metadata, and the registry publish carries whatever the ref says. Forget it and the
@@ -139,7 +140,7 @@ listing points at a superseded version with nothing downstream noticing.
 
 **Do not bulk-replace the old version across the repo.** `docker/README.md` quotes
 measured results (`gflow_cli : <version>`, `✅ measured`); rewriting those turns a
-record of what was tested into a false claim. Bump declaration sites only — the seven
+record of what was tested into a false claim. Bump declaration sites only — the eight
 above — and leave measurement records alone unless the measurement was re-run.
 
 Sites 1–3 and 6:
@@ -213,10 +214,10 @@ will fail the gate.
 **11. Commit the release prep.**
 
 ```bash
-# All seven version sites from step 6 — a bumped-but-unstaged site fails the gate
+# All eight version sites from step 6 — a bumped-but-unstaged site fails the gate
 # on the release branch, after the tag is already in your fingers.
 git add pyproject.toml .codex-plugin/plugin.json plugins/gflow/.claude-plugin/plugin.json
-git add src/gflow_cli/__init__.py uv.lock server.json docker/Dockerfile CHANGELOG.md
+git add src/gflow_cli/__init__.py uv.lock server.json docker/Dockerfile lhm.plugin.json CHANGELOG.md
 git add docs/PROJECT_STATUS.md                 # step 9b — enforced by check_release_artifacts
 git add docs/ website/docs/ skills/ .claude/commands/gflow/   # include any doc-review + mirror fixes
 # doc-review version-currency fixes often also touch ROOT docs — stage them too:
@@ -233,7 +234,7 @@ git commit -m "chore(release): v<NEW_VERSION>"
   entry. `_check_version_agreement` checks both; a half-bump fails the gate.
 - The release-prep commit must NOT carry a `Co-Authored-By` trailer (see reminders).
 
-**12. Tag the release commit.** Use `-s` for a signed annotated tag so GitHub shows **"Verified"**.
+**12. Tag the release commit.** Use `-s` for a signed annotated tag so GitHub shows **"Verified"** AND `.github/workflows/release.yml` passes the signed-tag gate (unsigned or lightweight tags are rejected by CI).
 
 First confirm `develop` has not moved since step 5 — anything merged there in the
 meantime is not in this branch and would ship in the *next* release while its
@@ -249,7 +250,10 @@ entries under `## [<NEW_VERSION>]`, re-run steps 4, **4b** and 10 — 4b because
 newcomers are user-facing features that just entered this release and each needs its
 `LIVE_VERIFICATION_v<NEW_VERSION>.md` row (v0.68.0 shipped #672 this way and the ledger
 had no row until a reviewer supplied one) — amend or add to the step 11 commit, and only
-then tag. If a tag was already created locally, `git tag -d v<NEW_VERSION>` and re-sign
+then tag. **Exception:** if the only newcomers are `docs(sponsors): refresh hall of fame`
+commits from `.github/workflows/sponsors.yml` (a daily bot that cannot see a release
+freeze), `git merge origin/develop` and move on — they carry no `[Unreleased]` entry, no
+4b row and nothing to re-verify. If a tag was already created locally, `git tag -d v<NEW_VERSION>` and re-sign
 it on the merged head — this is safe only while the tag is unpushed (see the **NEVER
 force-push a release tag** reminder below). `develop` can still move between this check
 and the step 13 push; that cannot corrupt the tag, it only means a late commit ships in
@@ -278,11 +282,12 @@ git cat-file -p v<NEW_VERSION> | grep -c "BEGIN SSH SIGNATURE"   # expect 1 (or 
 > `git config --global gpg.ssh.allowedSignersFile <path>`. See the `release-signing`
 > memory for the exact recipe. Do NOT treat this error as a signing failure.
 
-**13. Push the tag first** (bypasses branch protection):
+**13. Push the tag first** (bypasses branch protection; triggers the CI release workflow immediately):
 
-> **⚠ POINT OF NO RETURN — confirm with the user before this push.** A pushed
-> release tag must NOT be force-replaced (ship a PATCH instead). Get an explicit
-> go-ahead, then push.
+> **⚠ POINT OF NO RETURN — confirm with the user before this push.** Pushing the
+> tag immediately triggers `.github/workflows/release.yml` → **PyPI publish +
+> public GitHub Release**. A pushed release tag must NOT be force-replaced (ship a
+> PATCH instead). Get an explicit go-ahead, then push.
 
 ```bash
 git push origin v<NEW_VERSION>
@@ -300,7 +305,9 @@ gh pr create --base main --head chore/release-v<NEW_VERSION> \
   --title "chore(release): v<NEW_VERSION>"
 ```
 
-Wait for PR CI to go green (`gh pr checks <N> --watch`).
+Wait for PR CI to go green (`gh pr checks <N> --watch`). **The `SonarCloud analysis`
+check must be green (gate passed) — not just the test matrix.** If it is red or you
+want the verdict, run `/gflow:sonar <N>` and drive it to zero before merging.
 
 Before merging, leave the release worktree and remove it — `--delete-branch` deletes the
 local branch too, and git refuses to delete a branch a worktree has checked out
@@ -336,6 +343,24 @@ git push origin --delete chore/release-v<NEW_VERSION>
 > preserves it. (The release workflow already ran from the tag push in step 13 —
 > this PR is to bring the bump commit + integration history onto `main`.)
 
+**14b. Confirm `main` itself is green after the merge. A green release PR does not prove it.**
+The push to `main` runs its own CI and its own SonarCloud analysis, and both can fail where
+the PR passed:
+
+```bash
+gh run list --branch main --workflow ci.yml --limit 1 --json conclusion,headSha
+```
+
+- The run must be for the merge commit and conclude `success`. `startup_failure` with 0 jobs
+  means CI never ran. `gh run rerun` cannot recover it (it failed the same way again), so start
+  a fresh run with `gh workflow run ci.yml --ref main` and watch that one. This happened on the
+  v0.97.0 merge, and nobody noticed until the README badge turned red the next day.
+- Then run `/gflow:sonar main`. It must report the gate OK. On 2026-11-10 main went red while
+  the release PR and develop were both green: SonarSource updated its built-in Python
+  profile that afternoon, and main's new-code window, which had no project version, had
+  covered everything since 2026-05-16. CI now sends `sonar.projectVersion`, so the window
+  restarts at each release. A red gate here is still a STOP before announcing the release.
+
 **15. Back-merge `main` into `develop`.**
 
 After the release PR is merged, bring the bump commit back to `develop` so branches stay aligned.
@@ -357,7 +382,10 @@ If there are conflicts (rare — only if `develop` has commits that touched the 
 **16. Report.**
 
 Tell the user:
-- The tag is pushed. ghostflow publishes nothing from it: it isn't on PyPI.
+- Tag push triggered `.github/workflows/release.yml`.
+- Watch <https://github.com/ffroliva/gflow-cli/actions> for the release workflow.
+- On success: PyPI publish + GitHub Release with auto-generated notes.
+- On failure (most common: PyPI Trusted Publishing not yet configured): point to <https://pypi.org/manage/account/publishing/>.
 - `develop` is now synced with `main` (back-merge done in step 15).
 - The release worktree is gone (step 14); if Windows held its `.venv`, name the directory
   that still needs a manual delete.

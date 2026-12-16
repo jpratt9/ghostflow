@@ -1,6 +1,10 @@
+---
+description: "Drive gflow-cli from an AI assistant: Claude Code, Cursor, Codex or VS Code connect through its MCP server; CI checks each command for a tool or an exemption."
+---
+
 # Let your assistant drive it
 
-gflow-cli is built to be driven by an AI assistant. It ships an **MCP server**, so Claude, Cursor, or Copilot connects to it natively — no pasting docs, no copying commands back and forth. CLI-to-MCP parity is enforced in CI: anything the terminal can do, your assistant can do.
+gflow-cli is built to be driven by an AI assistant. It ships an **MCP server**, so Claude Code, Cursor, Codex, or VS Code connects to it natively — no pasting docs, no copying commands back and forth. CI checks that every CLI command has an MCP tool or a recorded reason it does not, so your assistant can do almost anything the terminal can.
 
 ## Start the server
 
@@ -38,6 +42,6 @@ The agent picks the Veo model, aspect, and prompt tooling, runs the generation o
 - **`--ui-mode`** — aborts up front when Flow's UI cohort isn't what the command needs, instead of burning a generation.
 
 !!! note "It runs on your account"
-    Even when an agent drives it, gflow-cli still uses your own headed Flow session and bills your own credits. The same alpha/account-risk caveats apply.
+    Even when an agent drives it, gflow-cli still uses your own headed Flow session and bills your own credits. The same account-risk caveats apply.
 
 Next: [**Known issues →**](KNOWN_ISSUES.md).

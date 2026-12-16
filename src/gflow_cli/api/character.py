@@ -16,18 +16,32 @@ from typing import Any
 
 import structlog
 
+from gflow_cli.errors import ConfigurationError
+
 __all__ = [
     "CHARACTER_MODELS",
     "Character",
     "CharacterCreateResult",
     "CharacterImageRequest",
+    "CharacterNotFoundError",
     "VOICES",
     "VOICE_NAMES",
     "Voice",
     "parse_characters",
+    "voice_from_wire",
 ]
 
 log = structlog.get_logger(__name__)
+
+
+class CharacterNotFoundError(ConfigurationError):
+    """The requested active character is absent from the project."""
+
+    problem_type = "https://gflow-cli.dev/errors/character-not-found"
+    title = "Character not found"
+    charged = "no"
+    next_action = "fix_input"
+
 
 # ---------------------------------------------------------------------------
 # Character models — the editor exposes EXACTLY two.
@@ -86,6 +100,7 @@ VOICES: tuple[Voice, ...] = (
     Voice("Callirrhoe", "Female, easy-going, mid pitch"),
     Voice("Charon", "Male, informative, lower pitch"),
     Voice("Despina", "Female, smooth, mid pitch"),  # descriptor unverified
+    Voice("Enceladus", "Male, breathy, lower pitch"),
     Voice("Erinome", "Female, clear, mid pitch"),
     Voice("Fenrir", "Male, excitable, younger pitch"),
     Voice("Gacrux", "Female, mature, mid pitch"),
@@ -109,6 +124,18 @@ VOICES: tuple[Voice, ...] = (
 
 # Convenience tuple of just the canonical names — for validation / back-compat.
 VOICE_NAMES: tuple[str, ...] = tuple(v.name for v in VOICES)
+_VOICE_BY_WIRE: dict[str, str] = {v.name.lower(): v.name for v in VOICES}
+
+
+def canonical_voice(name: str) -> str | None:
+    """The catalog's spelling of ``name`` (case-insensitive, trimmed), or ``None`` if unknown."""
+    return _VOICE_BY_WIRE.get(name.strip().lower())
+
+
+def voice_from_wire(wire_id: str) -> str:
+    """Wire ``aoede`` -> canonical ``Aoede``; an unknown id is kept verbatim, never renamed."""
+    cleaned = wire_id.strip()
+    return _VOICE_BY_WIRE.get(cleaned.lower(), cleaned)
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +213,9 @@ class CharacterCreateResult:
     name: str
     voice: str | None = None
     image_paths: tuple[str | None, ...] = ()
+    generated_new: bool = False
+    # #1811 / #1938: per slot, ``character_media_unread`` or ``character_image_download_failed``.
+    warnings: tuple[dict[str, str], ...] = ()
 
 
 # ---------------------------------------------------------------------------

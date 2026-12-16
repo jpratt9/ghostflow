@@ -16,6 +16,14 @@ project `5ee3e625-…`; evidence doc
 | `veo_3_1_quality` | **NONE** | x1–x4 | 100 | **REJECTED** |
 | `veo_3_1_lite_lower_priority` | picker MISS — **absence, not a broken selector; settled 2026-09-05, see the end of this file** | | | |
 
+**Update 2026-11-19 (#1375): three of these rows are leaving.** Flow's own catalog
+(`HTrJv`) lists `omni_flash` (Omni 1.1), `veo_3_1_fast` and `veo_3_1_quality` as retiring
+on 2026-12-05 (Flow moved it to 2026-12-07 on 2026-12-04, #1775); `api/model_catalog.py` holds the dates (`retires_on`), and the menu shows
+the older Omni with a retirement suffix. From that day, the duration control continues on
+`omni_1_2_flash` (slider, below), and `veo-quality`'s ingredient rejection stops mattering.
+Treat the rows above as history for those three models. Also measured that day on
+flow.google.com: `flow_operation_id` is Flow's workflow id there, not the media id.
+
 **Update 2026-11-07 (#1167/#1168, $0, flow.google.com):** Omni 1.2 Flash
 (`omni_1_2_flash`) sits beside Omni 1.1 in the model menu and replaces the duration
 radios with a range slider (`flow-duration-slider`, index 0..N = 3..N+3 s). The
@@ -31,6 +39,14 @@ and still applies to Veo. Spike: `docs/superpowers/spikes/2026-11-07-omni12-dura
 12s and 15s without the end frame on a Google AI Ultra account (no account here can
 reach past 10s, so that cap is theirs, not re-measured). Spike:
 `docs/superpowers/spikes/2026-11-08-omni12-interpolation-key.md`.
+
+**Update 2026-11-29 (#1594):** Veo 3.1 Fast and Quality start+end submits carry
+`veo_3_1_i2v_s_<tier>[_<segments>]_fl` keys, with `fl` after the tier and any duration or
+orientation segment (and before `_low_priority` on the Lite lower-priority keys). Live, Veo
+Fast at its default length sent `veo_3_1_i2v_s_fast_portrait_fl`. Veo Lite still sent
+`veo_3_1_interpolation_lite` on the same account. Flow's catalogue marks every start+end key
+with `VIDEO_REQUIREMENT_END_IMAGE`; `tests/api/fixtures/project_initial_data_extend_models.json`
+records it, and the guard is tested against it.
 
 **🎯 ROOT CAUSE of [[#451]]/#288:** `api/video.py:44` claims "the four `VEO_3_1_*`
 models cap at 8s" — presuming they render a duration control. **They render none.**
@@ -88,7 +104,7 @@ must strip ligatures AND not assume the English word.
   misses. A pt-BR run reported 5/5 "picker misses" for exactly this reason. Select
   the Video tab first (ligature `videocam`); production does it via
   `switch_to_video_mode`. **A "model picker missing" report may be a MODE problem,
-  not drift.** Video has only 2 aspects; image has 5 — a fast way to tell which
+  not drift.** Video has only 2 aspects; image has 5 or 14 — a fast way to tell which
   popover you are looking at.
 - An English-only `/Generating will use N credits/` regex returns null on pt-BR
   and reads as "no cost shown" — a silent wrong answer. Match a number next to a

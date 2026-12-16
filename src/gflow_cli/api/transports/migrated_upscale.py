@@ -13,17 +13,25 @@ import re
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from gflow_cli.api._engine import engine_timeout_errors
 from gflow_cli.api.image_upscale import TargetResolution
+from gflow_cli.api.refusal import upscale_cost_note, upscale_failure_outcome, upscale_refusal
 from gflow_cli.api.transports._common import raise_if_known_landing
-from gflow_cli.api.transports.batchexecute import parse_frames, rpc_errors
+from gflow_cli.api.transports._mc_common import promo_dismissed, url_rpcids
+from gflow_cli.api.transports.batchexecute import (
+    UNUSUAL_ACTIVITY_REASON,
+    parse_frames,
+    rpc_errors,
+)
 from gflow_cli.api.transports.migrated_composer import MIGRATED_PROJECT_URL
 from gflow_cli.errors import (
     TransportTimeoutError,
     UiSelectorDriftError,
     UpscaleUnavailableError,
+    WafRejectionError,
     WireFormatError,
+    nothing_submitted,
 )
 from gflow_cli.paths import extension_from_magic
 
@@ -35,8 +43,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 log = structlog.get_logger(__name__)
 
 UPSCALE_RPCID = "SPrCad"
+#: What the download menu's 2K/4K click may send: ``LcEY2c`` since 2026-12-12 (#559), whose
+#: reply is a media record. Its image reaches gflow through the page's blob; a refusal does not.
+_UI_UPSCALE_RPCIDS = (UPSCALE_RPCID, "LcEY2c")
 _DEFAULT_TIMEOUT_S = 90.0
 _MENU_TIMEOUT_MS = 5_000
+_ITEM_SETTLE_MS = 1_500
 
 # The download button in the image / video detail view (icon ligature, not a label).
 DOWNLOAD_BUTTON_SELECTOR = (
@@ -61,7 +73,76 @@ def menu_token_pattern(token: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![0-9A-Za-z]){re.escape(token)}(?![0-9A-Za-z])", re.IGNORECASE)
 
 
-async def find_download_menu_item(page: Page, token: str, *, route: str) -> Locator:
+#: A whole scale token (``270p``, ``2K``): what tells "Flow lists other scales" from drift.
+#: Matched against the words of a label, so no lookaround is needed for token boundaries.
+_SCALE = re.compile(r"\d+[pk]", re.IGNORECASE | re.ASCII)
+_WORD_SPLIT = re.compile(r"[^\da-z]+", re.IGNORECASE | re.ASCII)
+
+
+async def _settled_menu_item(
+    page: Page, token: str, *, route: str
+) -> tuple[Locator, Locator | None]:
+    """The open menu's items, and its ``token`` item once settled (``None`` if absent)."""
+    items = page.locator('[role="menuitem"]')
+    try:
+        await items.first.wait_for(state="visible", timeout=_MENU_TIMEOUT_MS)
+    except engine_timeout_errors() as exc:
+        raise UiSelectorDriftError(
+            detail=f"migrated upscale: the download menu did not open on {page.url}",
+            route=route,
+        ) from exc
+    match = items.filter(has_text=menu_token_pattern(token))
+    try:
+        # A grace period before "not offered" (exit 22, do not retry) is concluded.
+        await match.first.wait_for(state="visible", timeout=_ITEM_SETTLE_MS)
+        return items, match.first
+    except engine_timeout_errors():
+        return items, None
+
+
+async def listed_scales(items: Locator) -> list[str]:
+    """Every scale token (``270p``, ``4K``) the menu ``items`` carry, in menu order."""
+    texts = await items.all_inner_texts()
+    return [w for t in texts for w in _WORD_SPLIT.split(t) if _SCALE.fullmatch(w)]
+
+
+async def offered_default_scale(page: Page, candidates: tuple[str, ...], *, route: str) -> str:
+    """The first of ``candidates`` the open menu lists as an enabled item.
+
+    Only the first candidate gets the settle grace; the rest are read from the menu as it
+    stands. A menu that lists other scales but none of ``candidates`` enabled is exit 22,
+    naming them; one with no readable token returns the first, so the caller's item lookup
+    reports the drift (exit 23).
+    """
+    items, match = await _settled_menu_item(page, candidates[0], route=route)
+    offered = await listed_scales(items)
+    listed = {s.lower() for s in offered}
+    if match is not None:
+        listed.add(candidates[0])
+    for token in candidates:
+        if token in listed and not await is_menu_item_disabled(
+            items.filter(has_text=menu_token_pattern(token)).first
+        ):
+            return token
+    if not offered:
+        return candidates[0]
+    raise UpscaleUnavailableError(
+        detail=(
+            f"Flow offers none of {', '.join(candidates)} for this media: its download menu "
+            f"on {page.url} lists {', '.join(offered)} (a disabled item counts as not offered)."
+        ),
+        route=route,
+        remediation_hint=(
+            "With no scale given, gflow exports only these free scales. A scale that spends "
+            "credits, such as 4K, is exported only when asked for explicitly "
+            "(--scale 4k, or MCP scale='4k')."
+        ),
+    )
+
+
+async def find_download_menu_item(
+    page: Page, token: str, *, route: str, accepted: tuple[str, ...]
+) -> Locator:
     """The open download menu's item for resolution ``token``, picked by that token.
 
     Measured 2026-10-07 (scripts/dev/spike_upscale_menu_anchors.py, en) against the
@@ -70,24 +151,41 @@ async def find_download_menu_item(page: Page, token: str, *, route: str) -> Loca
     ORDER differs between the two (video 270p/720p/1080p vs 720p/1080p/270p) and the
     WORDS are translated ("2K (Aprimorada)", "Tamanho original"), but the resolution
     token itself is identical in en and pt. So the token is the only stable anchor —
-    it is a format name, not a translated label. A missing item is selector drift
-    (exit 23); a present-but-disabled one is the caller's tier gate (exit 22).
+    it is a format name, not a translated label. A present-but-disabled item is the
+    caller's tier gate (exit 22).
+
+    Flow decides the offered scales per media, and the offer changes (#1338, measured
+    2026-11-18; #559, 2026-11-30): an Omni 1.2 Flash clip lists 270p, 360p and 720p, and a
+    Veo 3.1 Lite clip went from 270p and 720p to also listing 1080p. So
+    a token missing from a menu whose other items carry scale tokens is Flow not
+    offering it (exit 22, naming what it does offer and which of those ``accepted``
+    holds); a menu with no scale token at all, or one whose text does carry ``token``,
+    means the anchor itself missed (exit 23).
     """
-    items = page.locator('[role="menuitem"]')
-    try:
-        await items.first.wait_for(state="visible", timeout=_MENU_TIMEOUT_MS)
-    except PlaywrightTimeoutError as exc:
-        raise UiSelectorDriftError(
-            detail=f"migrated upscale: the download menu did not open on {page.url}",
+    items, match = await _settled_menu_item(page, token, route=route)
+    if match is not None:
+        return match
+    offered = await listed_scales(items)
+    if offered and token.lower() not in {o.lower() for o in offered}:
+        usable = [o for o in offered if o.lower() in {a.lower() for a in accepted}]
+        raise UpscaleUnavailableError(
+            detail=(
+                f"Flow does not offer {token} for this media: its download menu on "
+                f"{page.url} lists {', '.join(offered)}."
+            ),
             route=route,
-        ) from exc
-    match = items.filter(has_text=menu_token_pattern(token))
-    if await match.count() == 0:
-        raise UiSelectorDriftError(
-            detail=f"migrated upscale: menu item for {token} was not found on {page.url}",
-            route=route,
+            remediation_hint=(
+                f"Flow decides which scales it offers for each item. Of those listed, "
+                f"gflow can export: {', '.join(usable)}."
+                if usable
+                else "Flow decides which scales it offers for each item, and none of the "
+                "listed ones is a scale gflow can export here."
+            ),
         )
-    return match.first
+    raise UiSelectorDriftError(
+        detail=f"migrated upscale: menu item for {token} was not found on {page.url}",
+        route=route,
+    )
 
 
 async def is_menu_item_disabled(item: Locator) -> bool:
@@ -104,9 +202,34 @@ async def wait_for_or_none(page: Page, selector: str, timeout_ms: int) -> Locato
     target = page.locator(selector).first
     try:
         await target.wait_for(timeout=timeout_ms)
-    except PlaywrightTimeoutError:
+    except engine_timeout_errors():
         return None
     return target
+
+
+#: A visible control that has not taken a click in this long will not (#1868).
+CLICK_TIMEOUT_MS = 10_000
+_UNRESPONSIVE_HINT = (
+    "Flow showed the control but it did not respond, which happens when the page has not "
+    "finished loading the media. Re-run the command; nothing was submitted, so no credits "
+    "were spent. If it keeps failing, file a bug at https://github.com/ffroliva/gflow-cli/issues."
+)
+
+
+async def click_or_drift(target: Locator, *, what: str, page: Page, route: str) -> None:
+    """Click ``target`` within ``CLICK_TIMEOUT_MS``; a click that never lands is exit 23.
+
+    Pre-submit clicks only: the remediation says nothing was submitted."""
+    try:
+        await target.click(timeout=CLICK_TIMEOUT_MS)
+    except engine_timeout_errors() as exc:
+        raise UiSelectorDriftError(
+            detail=f"{what} did not respond to a click within {CLICK_TIMEOUT_MS // 1000} s "
+            f"on {page.url}",
+            route=route,
+            remediation_hint=_UNRESPONSIVE_HINT,
+            next_action="retry",
+        ) from exc
 
 
 async def click_download_button(page: Page, *, media_id: str, prefix: str, route: str) -> None:
@@ -117,7 +240,12 @@ async def click_download_button(page: Page, *, media_id: str, prefix: str, route
             detail=f"{prefix}: download button not found for media_id {media_id} on {page.url}",
             route=route,
         )
-    await download_btn.click()
+    await click_or_drift(
+        download_btn,
+        what=f"{prefix}: download button for media_id {media_id}",
+        page=page,
+        route=route,
+    )
     await page.wait_for_timeout(500)
 
 
@@ -158,7 +286,9 @@ async def open_tile_download_menu(
             route=route,
             remediation_hint=missing_tile_hint(media_id, project_id),
         )
-    await tile.click()
+    await click_or_drift(
+        tile, what=f"{prefix}: {kind} tile for media_id {media_id}", page=page, route=route
+    )
     await page.wait_for_timeout(1000)
     await click_download_button(page, media_id=media_id, prefix=prefix, route=route)
 
@@ -184,14 +314,23 @@ def _unavailable_error(target_resolution: TargetResolution) -> UpscaleUnavailabl
     )
 
 
-def _sprcad_b64(text: str) -> str | None:
-    """The upscaled image's base64 in an ``SPrCad`` reply; raises on an RPC refusal."""
+def _sprcad_b64(text: str, scale: str) -> str | None:
+    """The image's base64 in an ``SPrCad`` reply; raises on either upscale RPC's refusal."""
     for err in rpc_errors(text):
-        if err.rpcid == UPSCALE_RPCID:
+        if err.rpcid in _UI_UPSCALE_RPCIDS:
+            if UNUSUAL_ACTIVITY_REASON in err.reasons:
+                raise upscale_refusal(rpcid=err.rpcid, code=err.code, scale=scale)
             raise WireFormatError(
-                detail=f"SPrCad RPC refused: code={err.code} reasons={err.reasons}",
+                detail=f"{err.rpcid} RPC refused: code={err.code} reasons={err.reasons}",
                 route="image_upscale",
+                remediation_hint=f"Flow refused the {scale} upscale; {upscale_cost_note(scale)}.",
+                **upscale_failure_outcome(scale),
             )
+    return sprcad_image_b64(text)
+
+
+def sprcad_image_b64(text: str) -> str | None:
+    """The base64 image at ``payload[1]`` of an ``SPrCad`` reply, if it carries one."""
     for rpcid, payload in parse_frames(text):
         if rpcid != UPSCALE_RPCID or not isinstance(payload, list):
             continue
@@ -201,15 +340,37 @@ def _sprcad_b64(text: str) -> str | None:
     return None
 
 
-def _sprcad_listener(found_b64: asyncio.Future[str]) -> Callable[[Response], Awaitable[None]]:
-    """A response listener that settles ``found_b64`` from the first ``SPrCad`` reply.
+def decode_upscaled_image(b64_data: str, scale_label: str) -> bytes:
+    """The image in an ``SPrCad`` reply's base64 string, checked to be a JPEG or PNG."""
+    try:
+        image_bytes = base64.b64decode(b64_data)
+    except ValueError as exc:
+        raise WireFormatError(
+            detail="upsampleImage returned undecodable image data",
+            route="upsampleImage",
+            **upscale_failure_outcome(scale_label),
+        ) from exc
+    if extension_from_magic(image_bytes) not in (".jpg", ".png"):
+        raise WireFormatError(
+            detail="upscaled output is not a valid PNG/JPEG",
+            route="upsampleImage",
+            **upscale_failure_outcome(scale_label),
+        )
+    return image_bytes
+
+
+def _sprcad_listener(
+    found_b64: asyncio.Future[str], scale: str
+) -> Callable[[Response], Awaitable[None]]:
+    """A response listener that settles ``found_b64`` from an upscale reply: image or refusal.
 
     An unreadable body is skipped, not a failure: Chrome evicted it on 6 of 12 measured
     upscales, and the page's own blob still carried the image (#1027).
     """
 
     async def on_response(response: Response) -> None:
-        if "batchexecute" not in response.url or UPSCALE_RPCID not in response.url:
+        url = response.url
+        if "batchexecute" not in url or not set(url_rpcids(url)) & set(_UI_UPSCALE_RPCIDS):
             return
         try:
             text = await response.text()
@@ -217,8 +378,8 @@ def _sprcad_listener(found_b64: asyncio.Future[str]) -> Callable[[Response], Awa
             log.debug("migrated_upscale.body_unreadable", error=str(exc))
             return
         try:
-            b64_val = _sprcad_b64(text)
-        except WireFormatError as exc:
+            b64_val = _sprcad_b64(text, scale)
+        except (WireFormatError, WafRejectionError) as exc:
             settle_exception(found_b64, exc)
             return
         if b64_val and not found_b64.done():
@@ -279,20 +440,24 @@ async def restore_capture_hooks(page: Page) -> None:
         pass
 
 
-async def _await_image(page: Page, found_b64: asyncio.Future[str], timeout_s: float) -> str:
-    """The ``SPrCad`` reply's image, or the page's blob of it when Chrome lost the body."""
+async def _await_image(
+    page: Page, found_b64: asyncio.Future[str], timeout_s: float, scale: str
+) -> str:
+    """An ``SPrCad`` reply's image, or the page's blob of the download."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     while loop.time() < deadline:
         if found_b64.done():
-            return await found_b64  # re-raises an SPrCad refusal
+            return await found_b64  # re-raises an upscale refusal
         captured: str | None = await page.evaluate("() => window._gflowCapturedBase64")
         if captured:
             return captured
         await asyncio.sleep(min(0.5, max(deadline - loop.time(), 0)))
     raise TransportTimeoutError(
-        detail=f"Timed out after {timeout_s}s waiting for {UPSCALE_RPCID} response from Flow",
+        detail=f"Timed out after {timeout_s}s waiting for the upscaled image from Flow",
         route="image_upscale",
+        remediation_hint=f"Flow had not returned the {scale} image; {upscale_cost_note(scale)}.",
+        **upscale_failure_outcome(scale),
     )
 
 
@@ -320,52 +485,43 @@ async def upscale_image_migrated(
     Returns:
         Raw decoded JPEG/PNG bytes.
     """
-    log.info("migrated_upscale.navigate", project_id=project_id, media_id=media_id)
-    await open_tile_download_menu(
-        page,
-        project_id=project_id,
-        media_id=media_id,
-        tile_selector=f'img[data-media-id="{media_id}"]',
-        tile_timeout_ms=30_000,
-        kind="image",
-        prefix="migrated upscale",
-        route="image_upscale",
-    )
+    async with promo_dismissed(page):  # #1557: the promo can cover the menu
+        with nothing_submitted():  # #1320: the menu click below is the first send
+            log.info("migrated_upscale.navigate", project_id=project_id, media_id=media_id)
+            await open_tile_download_menu(
+                page,
+                project_id=project_id,
+                media_id=media_id,
+                tile_selector=f'img[data-media-id="{media_id}"]',
+                tile_timeout_ms=30_000,
+                kind="image",
+                prefix="migrated upscale",
+                route="image_upscale",
+            )
 
-    scale_label = "4K" if target_resolution is TargetResolution.RES_4K else "2K"
-    btn_target = await find_download_menu_item(page, scale_label, route="image_upscale")
-    if await is_menu_item_disabled(btn_target):
-        raise _unavailable_error(target_resolution)
+            scale_label = "4K" if target_resolution is TargetResolution.RES_4K else "2K"
+            btn_target = await find_download_menu_item(
+                page, scale_label, route="image_upscale", accepted=("2K", "4K")
+            )
+            if await is_menu_item_disabled(btn_target):
+                raise _unavailable_error(target_resolution)
 
-    found_b64: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-    on_response = _sprcad_listener(found_b64)
-    page.on("response", on_response)
-    try:
-        await install_capture_hooks(page, "image")
-        await btn_target.click()
-        b64_data = await _await_image(page, found_b64, timeout_s)
-    finally:
-        page.remove_listener("response", on_response)
-        if not found_b64.done():
-            found_b64.cancel()
-        elif not found_b64.cancelled():
-            found_b64.exception()  # mark retrieved: a late refusal after a capture is moot
-        await restore_capture_hooks(page)
+        found_b64: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        on_response = _sprcad_listener(found_b64, scale_label.lower())
+        page.on("response", on_response)
+        try:
+            await install_capture_hooks(page, "image")
+            await btn_target.click()
+            b64_data = await _await_image(page, found_b64, timeout_s, scale_label)
+        finally:
+            page.remove_listener("response", on_response)
+            if not found_b64.done():
+                found_b64.cancel()
+            elif not found_b64.cancelled():
+                found_b64.exception()  # mark retrieved: a late refusal after a capture is moot
+            await restore_capture_hooks(page)
 
-    try:
-        image_bytes = base64.b64decode(b64_data)
-    except ValueError as exc:
-        raise WireFormatError(
-            detail="upsampleImage returned undecodable image data",
-            route="upsampleImage",
-        ) from exc
-
-    if extension_from_magic(image_bytes) not in (".jpg", ".png"):
-        raise WireFormatError(
-            detail="upscaled output is not a valid PNG/JPEG",
-            route="upsampleImage",
-        )
-
+    image_bytes = decode_upscaled_image(b64_data, scale_label)
     log.info(
         "migrated_upscale.completed",
         media_id=media_id,

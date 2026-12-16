@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.e2e._redacted_env import RedactedEnv
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -44,24 +46,42 @@ _UNRESOLVABLE_UUID = "11111111-2222-3333-4444-555555555555"
 _UPLOAD_FALLBACK_EVENT = "ui_automation_video.image_ref_upload_fallback"
 _PICKER_MISS_EVENT = "ui_automation_video.existing_asset_not_found"
 _SELECTED_EXISTING_EVENT = "ui_automation_video.image_ref_selected_existing"
+#: One contract, logged by whichever composer Flow served: the labs driver, or the
+#: flow.google.com in-place binder (#913). Which one ran is read from the run's own events.
+_HOST_EVENTS = {
+    "labs": {
+        "selected": _SELECTED_EXISTING_EVENT,
+        "upload": _UPLOAD_FALLBACK_EVENT,
+        "resolver_failed": "ui_automation_video.name_resolver_failed",
+    },
+    "migrated": {
+        "selected": "migrated.existing_references_attached",
+        "upload": "migrated.reference_uploaded",
+        "resolver_failed": "migrated.name_resolver_failed",
+    },
+}
 
 
-def _run_gflow(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _served(events: list[str]) -> dict[str, str]:
+    """The event names of the composer that ran: flow.google.com logs ``migrated.*``."""
+    return _HOST_EVENTS["migrated" if any(e.startswith("migrated.") for e in events) else "labs"]
+
+
+def _run_gflow(args: list[str], env: RedactedEnv) -> subprocess.CompletedProcess[str]:
     """Run `gflow <args>` with JSON structlog on stderr so events are assertable.
 
-    ``GFLOW_CLI_HOME`` is dropped so the child resolves the REAL platformdirs
-    home where `gflow auth login` planted the live session (the autouse
-    ``_isolate_settings`` fixture points it at a temp dir, which has no
-    profiles). ``e2e_env``'s isolated ``GFLOW_CLI_DB_PATH`` is kept: the
-    catalog these tests read is the one they populate themselves.
+    ``e2e_env`` already restores the REAL platformdirs home where `gflow auth login`
+    planted the live session; ``e2e_env``'s isolated ``GFLOW_CLI_DB_PATH`` is kept:
+    the catalog these tests read is the one they populate themselves.
     """
-    child_env = {k: v for k, v in env.items() if k != "GFLOW_CLI_HOME"}
     return subprocess.run(
         [sys.executable, "-m", "gflow_cli", *args],
         capture_output=True,
         text=True,
         check=False,
-        env={**child_env, "GFLOW_CLI_LOG_FORMAT": "json"},
+        # INFO: the events asserted below are info-level, and a command logs WARNING and
+        # above by default since #1041.
+        env=env | {"GFLOW_CLI_LOG_FORMAT": "json", "GFLOW_CLI_LOG_LEVEL": "INFO"},
     )
 
 
@@ -94,7 +114,7 @@ def _json_payload(stdout: str) -> dict[str, Any]:
 
 
 @pytest.mark.e2e_image
-def test_e2e_unresolvable_uuid_ref_fails_loud(e2e_env: dict[str, str], tmp_path: Path) -> None:
+def test_e2e_unresolvable_uuid_ref_fails_loud(e2e_env: RedactedEnv, tmp_path: Path) -> None:
     """A UUID ref that cannot be bound must abort, not generate without it (#393).
 
     This is the anti-silence guard: the reporter's pipeline lost a set plate
@@ -129,9 +149,14 @@ def test_e2e_unresolvable_uuid_ref_fails_loud(e2e_env: dict[str, str], tmp_path:
     # typed no-fallback error rather than a picker-miss event. A cataloged
     # name that misses still emits _PICKER_MISS_EVENT (see the cross-project
     # test's fallback path).
-    assert "could not be selected in the picker" in proc.stderr, (
-        f"expected the typed no-fallback abort; stderr tail: {proc.stderr[-600:]!r}"
-    )
+    if '"error_class": "FlowHostMigratedError"' in proc.stderr:
+        # flow.google.com: `--ref <uuid>` outside the catalog is not ported yet (#933), and
+        # the typed exit-36 refusal is the same no-silent-skip guarantee.
+        pass
+    else:
+        assert "could not be selected in the picker" in proc.stderr, (
+            f"expected the typed no-fallback abort; stderr tail: {proc.stderr[-600:]!r}"
+        )
     # `debug_picker_*.png` diagnostics are expected on a miss; only GENERATED
     # media must be absent.
     generated = [
@@ -143,9 +168,7 @@ def test_e2e_unresolvable_uuid_ref_fails_loud(e2e_env: dict[str, str], tmp_path:
 
 
 @pytest.mark.e2e_image
-def test_e2e_same_project_uuid_ref_selected_in_picker(
-    e2e_env: dict[str, str], tmp_path: Path
-) -> None:
+def test_e2e_same_project_uuid_ref_selected_in_picker(e2e_env: RedactedEnv, tmp_path: Path) -> None:
     """#529 happy path: a same-project UUID ref is selected in the picker.
 
     The catalog resolves the UUID to Flow's ``displayName``, the picker is
@@ -204,11 +227,12 @@ def test_e2e_same_project_uuid_ref_selected_in_picker(
         f"same-project UUID ref failed; stderr tail: {ref_run.stderr[-600:]!r}"
     )
     events = _events(ref_run.stderr)
-    assert _SELECTED_EXISTING_EVENT in events, (
-        f"expected the picker to select the existing asset ({_SELECTED_EXISTING_EVENT}); "
+    served = _served(events)
+    assert served["selected"] in events, (
+        f"expected the picker to select the existing asset ({served['selected']}); "
         f"observed events: {sorted(set(events))}"
     )
-    assert _UPLOAD_FALLBACK_EVENT not in events, (
+    assert served["upload"] not in events, (
         "a same-project ref must not duplicate-upload — the picker path regressed"
     )
     ref_payload = _json_payload(ref_run.stdout)
@@ -219,7 +243,7 @@ def test_e2e_same_project_uuid_ref_selected_in_picker(
 
 @pytest.mark.e2e_image
 def test_e2e_cross_project_uuid_ref_falls_back_to_upload(
-    e2e_env: dict[str, str], tmp_path: Path
+    e2e_env: RedactedEnv, tmp_path: Path
 ) -> None:
     """A cataloged ref whose tile the picker cannot reach is uploaded, not failed.
 
@@ -272,6 +296,8 @@ def test_e2e_cross_project_uuid_ref_falls_back_to_upload(
         e2e_env,
     )
 
+    if ref_run.returncode == 36:  # FlowHostMigratedError: Flow served flow.google.com
+        pytest.skip("a cross-project --ref <uuid> is not ported to flow.google.com yet (#933)")
     assert ref_run.returncode == 0, (
         f"cross-project UUID ref failed instead of falling back to upload; "
         f"stderr tail: {ref_run.stderr[-600:]!r}"

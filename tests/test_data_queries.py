@@ -356,6 +356,19 @@ def test_list_images_carries_prompt_aspect_model_local_path(seeded: Path) -> Non
     assert r.copy_count == 1  # seeded catalog has one local_file per asset
 
 
+@pytest.mark.parametrize("all_copies", [False, True])
+def test_list_images_takes_the_model_from_the_operation(seeded: Path, all_copies: bool) -> None:
+    # flow.google.com's reply names no model (#789), so the asset row holds NULL (#2000).
+    with sqlite3.connect(seeded) as conn:
+        conn.execute("UPDATE assets SET model = NULL WHERE kind = 'image'")
+    conn.close()
+
+    rows = list_images(db_path=seeded, profile="alice", limit=10, offset=0, all_copies=all_copies)
+
+    assert rows
+    assert all(r.model for r in rows)
+
+
 def test_list_images_pagination(seeded: Path) -> None:
     page1 = list_images(db_path=seeded, profile=None, limit=4, offset=0)
     page2 = list_images(db_path=seeded, profile=None, limit=4, offset=4)
@@ -387,6 +400,75 @@ def test_list_videos_carries_asset_status(seeded: Path, all_copies: bool) -> Non
     generated' read the same."""
     rows = list_videos(db_path=seeded, profile="alice", limit=1, offset=0, all_copies=all_copies)
     assert rows[0].status == "ready"
+
+
+def test_two_in_place_extends_list_videos_shows_latest_and_copy_count_one(tmp_path: Path) -> None:
+    """#1299 Item 4: two in-place extends must show the latest non-stale file and copy_count 1,
+    excluding superseded stale copies."""
+    from gflow_cli.data.models import AssetKind, AssetRecord
+    from gflow_cli.data.recorder import OperationRecorder
+    from gflow_cli.data.repository import DataRepository
+
+    pre_file = tmp_path / "pre.mp4"
+    pre_file.write_bytes(b"pre")
+    seg1_file = tmp_path / "z_seg1.mp4"
+    seg1_file.write_bytes(b"seg1")
+    seg2_file = tmp_path / "a_seg2.mp4"
+    seg2_file.write_bytes(b"seg2")
+
+    db_path = tmp_path / "gflow.db"
+    with DataStore.open(db_path) as store:
+        repo = DataRepository(store)
+        repo.upsert_profile("p", tmp_path)
+        repo.upsert_asset(
+            AssetRecord(
+                id="asset-1",
+                profile_name="p",
+                flow_project_id=None,
+                flow_media_id="media-ext",
+                flow_workflow_id="wf-orig",
+                flow_media_generation_id=None,
+                kind=AssetKind.VIDEO,
+                status="MEDIA_GENERATION_STATUS_SUCCESSFUL",
+                model="veo_orig",
+                aspect_ratio="16:9",
+                width=None,
+                height=None,
+                duration_seconds=5.0,
+                seed=None,
+                metadata_json={},
+            )
+        )
+        recorder = OperationRecorder(repo, prompt_mode="store")
+        # Initial file
+        recorder._persist_completed_video_file(
+            repo=repo,
+            profile_name="p",
+            flow_media_id="media-ext",
+            local_path=pre_file,
+            cloud_storage_info=None,
+        )
+        # Extend 1
+        recorder.record_extended_in_place(
+            profile_name="p",
+            media_id="media-ext",
+            workflow_id="wf-ext-1",
+            model_key="veo_ext_1",
+            local_path=seg1_file,
+        )
+        # Extend 2
+        recorder.record_extended_in_place(
+            profile_name="p",
+            media_id="media-ext",
+            workflow_id="wf-ext-2",
+            model_key="veo_ext_2",
+            local_path=seg2_file,
+        )
+
+        rows = list_videos(db_path=db_path, profile="p", limit=10, offset=0)
+        assert len(rows) == 1
+        assert rows[0].copy_count == 1
+        assert rows[0].local_path == str(seg2_file.resolve())
 
 
 # ─── list_profiles ────────────────────────────────────────────────────────────
@@ -744,9 +826,15 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
 
     repo.upsert_profile(name="alice", profile_dir=Path("/home/alice"))
     now = datetime.now(UTC)
-    cur_month = now.strftime("%Y-%m")
+    # On day 1 or 2 of a month, subtracting 1 or 2 days crosses into the previous month.
+    anchor = (
+        now
+        if now.day >= 3
+        else now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    )
+    expected_month = anchor.strftime("%Y-%m")
 
-    # Op 1: image t2i, imagen-3.0, succeeded, now
+    # Op 1: image t2i, imagen-3.0, succeeded, anchor
     repo.insert_operation(
         OperationRecord(
             id=str(uuid.uuid4()),
@@ -764,7 +852,7 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
             aspect_ratio="16:9",
             error_type=None,
             error_detail=None,
-            started_at=now.isoformat(),
+            started_at=anchor.isoformat(),
         )
     )
     # Op 2: same command, model, status, month
@@ -785,7 +873,7 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
             aspect_ratio="16:9",
             error_type=None,
             error_detail=None,
-            started_at=(now - timedelta(days=1)).isoformat(),
+            started_at=(anchor - timedelta(days=1)).isoformat(),
         )
     )
     # Op 3: video t2v, veo-2.0, failed
@@ -806,7 +894,7 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
             aspect_ratio="16:9",
             error_type="waf-rejection",
             error_detail=None,
-            started_at=(now - timedelta(days=2)).isoformat(),
+            started_at=(anchor - timedelta(days=2)).isoformat(),
         )
     )
     # Op 4: out of window (20 weeks ago)
@@ -837,8 +925,8 @@ def test_usage_stats_groups_by_command_model_status_month(tmp_path: Path) -> Non
 
     # Verify grouping
     row_map = {(r.command, r.model, r.status, r.month): r.n for r in rows}
-    assert row_map[("image t2i", "imagen-3.0-generate-002", "succeeded", cur_month)] == 2
-    assert row_map[("video t2v", "veo-2.0", "failed", cur_month)] == 1
+    assert row_map[("image t2i", "imagen-3.0-generate-002", "succeeded", expected_month)] == 2
+    assert row_map[("video t2v", "veo-2.0", "failed", expected_month)] == 1
 
 
 def test_usage_stats_never_selects_prompt_columns(tmp_path: Path) -> None:

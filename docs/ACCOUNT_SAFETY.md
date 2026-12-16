@@ -1,10 +1,10 @@
-# Account safety — what this tool does, what it doesn't, and what it can't promise
+# Account safety: gflow-cli and your Google account
 
-> **The short answer.** Automating a Google product that has no public API carries
-> real account risk, and nothing on this page removes it. What gflow-cli does is
-> avoid looking like a bot *by not behaving like one*, fail loudly instead of
-> hammering a surface that pushed back, and tell you the truth when Google blocks
-> it. What it does **not** do is hide from Google.
+> **The short answer.** gflow-cli automates Google Flow on your own Google
+> account, and that carries real account risk that nothing on this page removes.
+> What gflow-cli does is avoid looking like a bot *by not behaving like one*, fail
+> loudly instead of hammering a surface that pushed back, and tell you the truth
+> when Google blocks it. What it does **not** do is hide from Google.
 >
 > This page exists because everything below was already true and scattered across
 > five files, so a reasonable person could not find it before deciding to install
@@ -19,7 +19,7 @@ They have different answers, so separate them:
 
 | | What it is | What it costs | How it shows up |
 |---|---|---|---|
-| **Rate limiting / quota** | Ordinary usage limits on your own account | Nothing — you wait | Exit **21**, "Daily or per-minute model quota reached" (the message names the model) |
+| **Rate limiting / quota** | Daily/per-minute model quota reached, or HTTP 429 throttling (including speech/transcription endpoints) | Nothing — you wait for the quota or throttle to reset (or switch models when a generation quota is hit) | Exit **4** (**40** with `GFLOW_CLI_EXIT_CODES=2`), `RateLimitError` |
 | **A WAF / reCAPTCHA block** | Google's bot-scoring decided a *profile* looks automated | Nothing directly, but that profile is unusable until the score decays | Exit **10**, `WafRejectionError`, `PUBLIC_ERROR_UNUSUAL_ACTIVITY` |
 
 Neither is an account ban. **We have never observed an account ban**, on any of
@@ -37,12 +37,17 @@ so most failure modes cost you nothing but time — see the cost note in the
 None of this is stealth. It is the difference between "software using a browser"
 and "software that obviously is not a human".
 
-**It drives real, headed Chrome.** The `ui_automation` transport requires headed
-system Chrome (`channel=chrome`). Headless Chromium is rejected by reCAPTCHA
-Enterprise with an immediate 403 regardless of anything else you do, so headless
-is not an option the tool quietly takes — it is a supported setting only for
-transports that never touch the Flow UI. A silent downgrade from real Chrome to
-bundled Chromium is treated as a **fatal error**, not a fallback (#222).
+**It uses system Chrome, and only where it must.** Every browser gflow starts is
+system Chrome (`channel=chrome`) on the saved profile; a silent downgrade to bundled
+Chromium is treated as a **fatal error**, not a fallback (#222). For the measured
+request shapes, Chrome runs headless only to mint the reCAPTCHA token, and the request
+goes to Flow over direct HTTP. The commands that still drive Flow's interface run it
+headed, except `video extend` on flow.google.com, the page fallback of `media trash` /
+`media restore`, the video download-menu upscales (4K unmeasured), image-to-image from one local `--ref` file in an existing project on an otherwise direct request, a credit-capped text-to-video of an explicit measured key, reference-to-video from one local image, and a `movie run` with no characters and no instruction cards, which run headless under `auto` (`GFLOW_CLI_TRANSPORT=ui_automation` keeps them headed); `GFLOW_CLI_BROWSER_VISIBILITY=headed` shows the window for every command. The
+per-command list is in [BROWSER_MODES](BROWSER_MODES.md). The headless mint was
+measured as accepted on two accounts on Windows
+([spike](superpowers/spikes/2026-11-27-direct-video-and-headless-mint.md)); macOS,
+Linux and accounts Flow serves on labs.google are unmeasured.
 
 **Except credit reads.** On Windows and Linux, `gflow credits` and `gflow_get_credits` send
 the profile's saved Google session from gflow's own HTTP client by default, with no browser
@@ -88,7 +93,9 @@ auto-retry, because retrying only inflates per-profile heat.**
   you" checks or reCAPTCHA refusals on your account.
 - **No fingerprint spoofing**, beyond the opt-in patched engine below. No canvas
   noise, no UA lying, no timezone games.
-- **No headless "unlock".** The patchright option is explicitly *not* one.
+- **No stealth headless mode.** The headless browser announces itself as
+  `HeadlessChrome` in its user agent; gflow does not hide that. The patchright option
+  is not a headless disguise either.
 - **No pretence that it is not automation.** It drives a browser; Google can see a
   browser being driven.
 - **No ToS circumvention claim.** Automating Flow may violate Google's terms. That
@@ -104,7 +111,7 @@ pacing is defensible; a stealth feature that fails silently in six months is not
 |---|---|
 | `--jitter 10-30` / [`GFLOW_CLI_JITTER_RANGE`](CONFIGURATION.md#gflow_cli_jitter_range) | After a 403, or before a large batch. Widens the between-submission pause. `--jitter 0` disables pacing entirely (don't) |
 | `--project <id>` | Repeated runs (`t2i`, `i2i`, multi-prompt `t2i`, `gflow run`) — avoids project churn |
-| [`GFLOW_CLI_BROWSER_ENGINE=patchright`](CONFIGURATION.md#gflow_cli_browser_engine) | Opt-in patched Playwright that avoids the `Runtime.enable` CDP leak, for stronger reCAPTCHA-Enterprise evasion on the **headed** path. Install separately (`pip install patchright`). Not a headless unlock |
+| [`GFLOW_CLI_BROWSER_ENGINE=patchright`](CONFIGURATION.md#gflow_cli_browser_engine) | Opt-in patched Playwright that avoids the `Runtime.enable` CDP leak, for stronger reCAPTCHA-Enterprise evasion on the **headed** path. Install separately (`pip install 'gflow-cli[patchright]'`). Not a headless unlock |
 | `--profile <name>` | Spread work across profiles; a profile that has been driven hard is the "hottest" |
 
 ## Field data — what actually triggers a block
@@ -124,6 +131,17 @@ guidance: [DEBUGGING § WAF cadence](DEBUGGING.md#waf-cadence).
 You will see `WafRejectionError` (exit 10) and `PUBLIC_ERROR_UNUSUAL_ACTIVITY`.
 It is **per profile, not per account** — the same code path on a different
 profile of the same account has succeeded the same day.
+
+gflow retries a refused submit **once**, from a new headless browser process: a page
+Flow has refused stayed refused for about 20 minutes in measurement, while a fresh
+browser process was accepted. A second refusal is final and not charged; its message
+points here. A `video upscale` with no scale given then tries the download menu at 720p or the
+270p GIF, never 1080p again, and keeps the refusal if neither is offered ([#1911](https://github.com/ffroliva/gflow-cli/issues/1911)).
+
+A refused **video upscale** may not be a bot check at all: on one account whose download menu
+did not offer the scale, Flow refused every upscale request the same way, and waits of up to an
+hour did not clear it. Check the clip's download options in Flow before waiting
+([DIRECT_TRANSPORT § Refusals observed](DIRECT_TRANSPORT.md#refusals-observed)).
 
 1. **Stop.** Each rejected request can raise the score further.
 2. **Cool down** 30–60 min, then probe with a single small generation before

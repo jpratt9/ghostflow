@@ -13,11 +13,11 @@
 
 These are non-negotiable. They override default agent behavior where conflicts exist.
 
-- **TDD before code.** Write a failing test, then the minimum production code to make it pass, then refactor. Coverage floor: 80% overall. See [CONTRIBUTING.md](../CONTRIBUTING.md).
+- **TDD before code.** Write a failing test, then the minimum production code to make it pass, then refactor. Coverage floor: 90% overall and on new code (target: 95%). See [CONTRIBUTING.md](../CONTRIBUTING.md).
 - **Documentation is first-class.** Any user-facing, operator-facing, architecture, configuration, workflow, or agent-rule change must update the matching docs, changelog/release note when relevant, and docs index if a new doc is added. If no docs change, record the reason in the PR/checklist. `scripts/ci/check_doc_links.py` must pass before merge.
 - **No raw `print()` or `import logging` in `src/`.** Structured logging via `structlog` only.
 - **No secrets in commits.** `.env`, `.env.local` and `$GFLOW_CLI_HOME/.env` are all gitignored; never commit any of them. Note gflow only READS `.env` (CWD and home) — see [CONFIGURATION.md](CONFIGURATION.md). `pre-commit` hooks run `detect-secrets` on staged content.
-- **No AI attribution in commit messages.** `Co-Authored-By:` trailers are fine when explicitly requested; auto-generated `🤖 Generated with…` footers are not.
+- **No AI attribution in commit messages.** No `Co-Authored-By:` trailer naming an AI assistant and no `🤖 Generated with…` footer, even when an agent harness asks for one; a trailer for a human co-author is fine. CI enforces it on every pull request (`scripts/ci/check_commit_trailers.py`).
 - **Branch naming.** `feature/`, `bugfix/`, `hotfix/`, `chore/`, `docs/`, `test/`, `release/`. Never `claude/` or unprefixed.
 - **Signed tags only.** Releases tag with `git tag -s vX.Y.Z`. CI rejects unsigned or lightweight tags.
 - **Back-merge `main → develop` after every release.** See the `release-back-merge-gap-recovery` runbook in agent memory.
@@ -31,7 +31,7 @@ The `gflow` CLI exposes these command groups (full reference in [docs/USAGE.md](
 - `gflow image` — `t2i` / `i2i` / `upload` (Imagen / Nano Banana).
 - `gflow video` — `t2v` / `i2v` / `r2v` / `batch`, plus `chain` (last-frame I2V chaining from a JSONL manifest; link 0 is t2v, later links are i2v seeded by the previous clip's last frame; veo models only).
 - `gflow character` — `create` / `list` / `show` / `voices`: reusable, project-scoped Flow Character entities (a named subject with reference images, optional voice and personality) for consistent subjects across generations. See [docs/CHARACTER.md](CHARACTER.md).
-- `gflow scene` — `create` / `show`: compose ordered clips into a scene; `create --output` renders a credit-free server-side extended video via `runVideoFxConcatenation` (no local ffmpeg).
+- `gflow scene` — `create` / `show`: compose ordered clips into a scene; `create --out-file` renders a credit-free server-side extended video via `runVideoFxConcatenation` (no local ffmpeg).
 - `gflow data` — query the local SQLite catalog.
 
 ## Routing rules
@@ -46,7 +46,7 @@ The `gflow` CLI exposes these command groups (full reference in [docs/USAGE.md](
 Before merge, verify each item and record the evidence in the PR or final handoff:
 
 - **Scope complete:** issue acceptance criteria are met, and any deferred item is named with an issue or follow-up.
-- **Tests prove behavior:** behavior changes have focused tests, and the full non-live suite passes with coverage at or above 80%.
+- **Tests prove behavior:** behavior changes have focused tests, and the full non-live suite passes with coverage at or above 90% (target: 95%).
 - **Documentation is current:** user-facing, operator-facing, architecture, configuration, workflow, and agent-rule changes update the matching docs; new docs are linked from `docs/INDEX.md`; `scripts/ci/check_doc_links.py` passes.
 - **Quality gates pass:** repo hygiene, documentation links, ruff check, ruff format check, pyright, and pytest all pass from a clean checkout-equivalent state.
 - **Operational risks are explicit:** live/e2e gaps, credit-spending tests, auth/browser limitations, and platform caveats are called out instead of hidden.
@@ -79,12 +79,13 @@ doc changes. Everything else: assess before you build.
 | No `print()` in `src/` | ruff `T20` (`tests/**`, `scripts/**` exempt) | **hard** (CI lint) |
 | Doc links resolve | `scripts/ci/check_doc_links.py` | **hard** (CI) |
 | No tracked artefacts / hardcoded paths | `scripts/ci/check_repo_hygiene.py` | **hard** (CI + pre-commit) |
-| Coverage ≥ 80% | `pytest --cov-fail-under` | **hard** (CI) |
+| Coverage ≥ 90% (target 95%) | `coverage report --fail-under=90` / SonarCloud | **hard** (CI) |
+| Signed tags | release workflow | **hard** (CI) |
 | Material-path list ↔ SKILL §1 in sync | `test_material_list_sync_passes_on_real_skill` | **hard** (CI) |
-| Conventional branch prefix | `check_repo_hygiene.py::_check_branch_name` | **advisory** (warns; never blocks — platforms create `claude/*` branches, and it no-ops in CI's detached-HEAD checkout) |
-| predict / council on material paths | `check_materiality.py` | **advisory** (recommendation in its output) |
+| Conventional branch prefix | `check_repo_hygiene.py::_check_branch_name` | **advisory** (warns; never blocks — platforms create `claude/*` / `dependabot/*` branches, and it no-ops in CI's detached-HEAD checkout) |
+| predict / council on material paths | `governance-advisory.yml` + `check_materiality.py` | **advisory** (recommendation in the job summary) |
 | Traceability (plan reference + tests) | `check_materiality.py` | **advisory** (report-only) |
-| Gutted docs + references to deleted paths | `check_deletions.py` | **advisory** (`::warning::` + job summary; [#713](https://github.com/ffroliva/gflow-cli/issues/713)) |
+| Gutted docs + references to deleted paths | `governance-advisory.yml` + `check_deletions.py` | **advisory** (`::warning::` + job summary; [#713](https://github.com/ffroliva/gflow-cli/issues/713)) |
 
 ### Materiality coverage (path → recommended gate)
 

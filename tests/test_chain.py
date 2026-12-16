@@ -48,7 +48,13 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
+import gflow_cli.chain as chain_mod
+from gflow_cli.api.client import FlowApiClient
+from gflow_cli.api.credit_cap import CreditBudget
+from gflow_cli.api.dto import ProjectInfo
+from gflow_cli.api.transports.migrated_composer import attach_submit_evidence
 from gflow_cli.api.video import (
     Aspect,
     GenerateVideoRequest,
@@ -58,23 +64,33 @@ from gflow_cli.api.video import (
     VideoStatus,
 )
 from gflow_cli.chain import ChainLinkSpec, reject_unusable_links, run_chain
+from gflow_cli.cli_video_reporting import _chain_json
+from gflow_cli.config import Settings
+from gflow_cli.diagnostics import IncidentRecorder
 from gflow_cli.errors import (
+    AuthExpiredError,
     ChainPartialError,
+    ContentPolicyError,
+    CreditCapExceededError,
+    GFlowError,
     ModelModeIncompatibilityError,
+    TransportTimeoutError,
     WireFormatError,
+    exit_code_for,
 )
 
 
 # --------------------------------------------------------------------------- #
 # helpers / fixtures
 # --------------------------------------------------------------------------- #
-def _ok_result(media_id: str, local_path: Path) -> VideoResult:
+def _ok_result(media_id: str, local_path: Path, quoted_credits: int | None = None) -> VideoResult:
     """A successful, downloaded VideoResult for one link."""
     return VideoResult(
         status=VideoStatus(media_id=media_id, status="MEDIA_GENERATION_STATUS_SUCCESSFUL"),
         local_path=local_path,
         project_id=f"proj-{media_id}",
         flow_operation_id=f"op-{media_id}",
+        quoted_credits=quoted_credits,
     )
 
 
@@ -122,6 +138,214 @@ def _two_link_specs() -> list[ChainLinkSpec]:
 # --------------------------------------------------------------------------- #
 # tests
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_chain_deducts_credit_quote_and_marks_partial_refusal(tmp_path: Path) -> None:
+    accepted: list[GenerateVideoRequest] = []
+
+    async def generate(*, req: GenerateVideoRequest, **_: Any) -> VideoResult:
+        accepted.append(req)
+        if req.max_credits == 2:
+            raise CreditCapExceededError(quoted=4, max_credits=2)
+        return _ok_result("m0", tmp_path / "link0.mp4", quoted_credits=4)
+
+    client = MagicMock(name="FlowApiClient")
+    client.generate_video = AsyncMock(side_effect=generate)
+    with pytest.raises(CreditCapExceededError) as caught:
+        await run_chain(
+            client=client,
+            links=_two_link_specs(),
+            out_dir=tmp_path,
+            model=VideoModel.VEO_3_1_LITE,
+            extractor=_fake_extractor([]),
+            max_credits=6,
+        )
+    assert [req.max_credits for req in accepted] == [6, 2]
+    assert caught.value.charged == "yes"
+    assert caught.value.next_action == "reconcile"
+    assert caught.value.completed_media_ids == ["m0"]
+    assert caught.value.to_problem_details()["completed_media_ids"] == ["m0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "raised_type"),
+    [
+        (TransportTimeoutError, TransportTimeoutError),
+        (WireFormatError, ChainPartialError),
+        (AuthExpiredError, AuthExpiredError),
+        (ContentPolicyError, ContentPolicyError),
+    ],
+)
+async def test_chain_lists_completed_and_accepted_media(
+    tmp_path: Path, error_type: type[GFlowError], raised_type: type[GFlowError]
+) -> None:
+    error = error_type("poll failed")
+    attach_submit_evidence(error, quoted_credits=None, started_ids=["m2"])
+    client = MagicMock()
+    client.generate_video = AsyncMock(
+        side_effect=[
+            _ok_result("m0", tmp_path / "0.mp4"),
+            _ok_result("m1", tmp_path / "1.mp4"),
+            error,
+        ]
+    )
+    with pytest.raises(raised_type) as caught:
+        await run_chain(
+            client=client,
+            links=[ChainLinkSpec(prompt=f"link {i}") for i in range(3)],
+            out_dir=tmp_path,
+            model=VideoModel.VEO_3_1_LITE,
+            extractor=_fake_extractor([]),
+        )
+    assert caught.value.to_problem_details()["completed_media_ids"] == ["m0", "m1", "m2"]
+    if raised_type is error_type:
+        assert caught.value is error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("synthetic-private-chain-sentinel"),
+        PlaywrightError("Target closed: synthetic-private-chain-sentinel"),
+    ],
+    ids=["runtime", "target-closed"],
+)
+async def test_chain_preserves_partial_result_after_raw_accepted_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    clip = tmp_path / "link0.mp4"
+    budget = CreditBudget(10)
+    monkeypatch.setattr(chain_mod, "CreditBudget", lambda _: budget)
+    requests: list[GenerateVideoRequest] = []
+
+    class Transport:
+        async def generate_video(self, *, request: GenerateVideoRequest, **_: Any) -> VideoResult:
+            requests.append(request)
+            if len(requests) == 1:
+                clip.write_bytes(b"fake clip")
+                return _ok_result("m0", clip, quoted_credits=4)
+            attach_submit_evidence(error, quoted_credits=3, started_ids=["m1"])
+            raise error
+
+    settings = Settings(home=tmp_path, incident_capture=True)
+    client = FlowApiClient(profile_dir=tmp_path / "profile", settings=settings)
+    client._recorder = IncidentRecorder(settings)
+    client.transport = Transport()  # type: ignore[assignment]
+    client.create_project = AsyncMock(return_value=ProjectInfo(project_id="project", title="p"))
+    recorder = MagicMock()
+
+    with pytest.raises(ChainPartialError) as caught:
+        await run_chain(
+            client=client,
+            links=_two_link_specs(),
+            out_dir=tmp_path,
+            model=VideoModel.VEO_3_1_LITE,
+            extractor=_fake_extractor([]),
+            recorder=recorder,
+            max_credits=10,
+        )
+
+    partial = caught.value
+    assert [req.max_credits for req in requests] == [10, 6]
+    assert budget.remaining == 3
+    assert getattr(partial, "quoted_credits", None) == 3
+    assert partial.completed_media_ids == ["m0", "m1"]
+    assert partial.partial_results == [clip] and clip.is_file()
+    assert partial.retryable is False
+    assert partial.next_action == "reconcile"
+    assert partial.incident_ref is not None
+    assert partial.incident_ref is getattr(error, "incident_ref", None)
+    assert "synthetic-private-chain-sentinel" not in partial.detail
+    assert "m1" in partial.detail  # the console prints detail, never completed_media_ids
+    envelope = partial.to_problem_details()
+    assert envelope["completed_media_ids"] == ["m0", "m1"]
+    assert "synthetic-private-chain-sentinel" not in repr(envelope)
+    assert "--resume-from" in partial.remediation_hint
+    assert exit_code_for(partial) == 21
+    result = _chain_json(
+        chain_id="fake-chain",
+        results=[],
+        partial=True,
+        completed_paths=partial.partial_results,
+        error=partial,
+    )
+    assert result["partial"] is True
+    assert result["completed_paths"] == [str(clip)]
+    assert result["charged"] == "maybe"
+    assert result["next_action"] == "reconcile"
+    assert result["completed_media_ids"] == ["m0", "m1"]
+    completed, pending = [call.args[0] for call in recorder.record_chain_link.call_args_list]
+    assert completed.local_path == clip
+    assert pending.media_id == "m1" and not pending.local_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_chain_persists_a_started_but_unresolved_link_for_resume(
+    tmp_path: Path,
+) -> None:
+    from gflow_cli.errors import CreditCapExceededError
+
+    client = MagicMock(name="FlowApiClient")
+    error = CreditCapExceededError(quoted=None, max_credits=4, completed_media_ids=["orphan"])
+    error.charged, error.next_action = "maybe", "reconcile"
+    client.generate_video = AsyncMock(side_effect=error)
+    recorder = MagicMock()
+
+    with pytest.raises(CreditCapExceededError):
+        await run_chain(
+            client=client,
+            links=_two_link_specs(),
+            out_dir=tmp_path,
+            model=VideoModel.VEO_3_1_LITE,
+            recorder=recorder,
+            extractor=_fake_extractor([]),
+            max_credits=4,
+        )
+
+    (pending,) = recorder.record_chain_link.call_args.args
+    assert pending.media_id == "orphan"
+    assert pending.local_path.name == ".gflow-pending-orphan.mp4"
+    assert not pending.local_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_chain_records_completed_link_when_billed_submit_returns_no_quote(
+    tmp_path: Path,
+) -> None:
+    from gflow_cli.errors import CreditCapExceededError
+
+    clip = tmp_path / "m0.mp4"
+    clip.write_bytes(b"mp4")
+    client = MagicMock(name="FlowApiClient")
+    client.generate_video = AsyncMock(
+        return_value=VideoResult(
+            status=VideoStatus(media_id="m0", status="MEDIA_GENERATION_STATUS_SUCCESSFUL"),
+            local_path=clip,
+            quoted_credits=None,
+        )
+    )
+    recorder = MagicMock()
+
+    with pytest.raises(CreditCapExceededError) as caught:
+        await run_chain(
+            client=client,
+            links=_two_link_specs(),
+            out_dir=tmp_path,
+            model=VideoModel.VEO_3_1_LITE,
+            recorder=recorder,
+            extractor=_fake_extractor([tmp_path / "f0.jpg"]),
+            max_credits=4,
+        )
+
+    assert caught.value.charged == "maybe"
+    assert caught.value.next_action == "reconcile"
+    assert caught.value.completed_media_ids == ["m0"]
+    recorder.record_chain_link.assert_called_once()
+    assert recorder.record_chain_link.call_args.args[0].media_id == "m0"
+
+
 async def test_links_run_strictly_sequentially(tmp_path: Path) -> None:
     """generate_video is awaited exactly once per link, in link order."""
     results = [
@@ -511,3 +735,81 @@ async def test_on_link_failed_hook_receives_request_and_error(tmp_path: Path) ->
     failed_req, failed_exc = failed[0]
     assert failed_req.prompt == "the cat stretches and walks off"
     assert isinstance(failed_exc, WireFormatError)
+
+
+async def test_a_resumed_link_keeps_its_manifest_index_and_is_seeded(tmp_path: Path) -> None:
+    """#1300: link 2 of a resumed chain is link 2, an i2v seeded from link 1's clip."""
+    prev_clip = tmp_path / "link1.mp4"
+    prev_clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    client = _make_client([_ok_result("m2", tmp_path / "link2.mp4")])
+    recorder = MagicMock()
+    extracted: list[tuple[Path, Path]] = []
+
+    def _extract(src: Path, dst: Path, *, offset_ms: int = 0) -> Path:
+        dst.write_bytes(b"\xff\xd8\xff\xd9")
+        extracted.append((src, dst))
+        return dst
+
+    out = await run_chain(
+        client=client,
+        links=[ChainLinkSpec(prompt="p2")],
+        out_dir=tmp_path,
+        model=VideoModel.VEO_3_1_LITE,
+        extractor=_extract,
+        recorder=recorder,
+        start_index=2,
+        seed_clip=prev_clip,
+    )
+
+    req = client.generate_video.await_args.kwargs["req"]
+    assert req.mode == Mode.I2V
+    assert extracted == [(prev_clip, tmp_path / "link1_lastframe.jpg")]
+    assert req.start_image == tmp_path / "link1_lastframe.jpg"
+    assert [r.index for r in out] == [2]
+    assert recorder.record_chain_link.call_args.args[0].index == 2
+    assert out[0].frame_path is None  # still the final link
+
+
+async def test_a_resumed_link_without_a_seed_is_refused_not_sent_as_t2v(tmp_path: Path) -> None:
+    """#1300: an index past 0 with nothing to seed it must not fall back to t2v."""
+    client = _make_client([_ok_result("m1", tmp_path / "link1.mp4")])
+
+    with pytest.raises(ValueError, match="seed_clip"):
+        await run_chain(
+            client=client,
+            links=[ChainLinkSpec(prompt="p1")],
+            out_dir=tmp_path,
+            model=VideoModel.VEO_3_1_LITE,
+            extractor=_fake_extractor([]),
+            start_index=1,
+        )
+    client.generate_video.assert_not_awaited()
+
+
+async def test_a_raising_relocate_leaves_the_downloaded_clip_recorded(tmp_path: Path) -> None:
+    """#1293 review: the relocate hook runs off the loop, and any error it raises is
+    absorbed so the paid clip is still recorded and returned at its download path."""
+    import threading
+
+    clip = tmp_path / "link0.mp4"
+    client = _make_client([_ok_result("m0", clip)])
+    recorder = MagicMock()
+    threads: list[int] = []
+
+    def _relocate(index: int, result: VideoResult) -> VideoResult:
+        threads.append(threading.get_ident())
+        raise RuntimeError("relocate bug")
+
+    out = await run_chain(
+        client=client,
+        links=[ChainLinkSpec(prompt="p0")],
+        out_dir=tmp_path,
+        model=VideoModel.VEO_3_1_LITE,
+        extractor=_fake_extractor([]),
+        recorder=recorder,
+        relocate=_relocate,
+    )
+
+    assert threads and threads[0] != threading.get_ident(), "relocate ran on the event loop"
+    assert [r.local_path for r in out] == [clip]
+    assert recorder.record_chain_link.call_args.args[0].local_path == clip

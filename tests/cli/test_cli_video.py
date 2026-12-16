@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
 
+from gflow_cli.api.dto import ProjectInfo
 from gflow_cli.api.video import VideoModel
 from gflow_cli.cli_video import video
 from gflow_cli.data.models import AssetKind
+from tests.cli.fakes import FakeVideoRecorder
 
 
 def _make_result(succeeded: bool, local_path: Path | None = None) -> object:
@@ -133,22 +137,6 @@ def test_t2v_does_not_instantiate_ui_automation_transport_directly(tmp_path: Pat
     assert result.exception is None or not isinstance(result.exception, AssertionError)
 
 
-class FakeVideoRecorder:
-    def __init__(self) -> None:
-        self.started: list[dict] = []
-        self.completed: list[dict] = []
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-    def record_started_video(self, **kwargs):
-        self.started.append(kwargs)
-
-    def record_completed_video(self, **kwargs):
-        self.completed.append(kwargs)
-
-
 def test_t2v_records_started_then_completed(tmp_path: Path) -> None:
     """Recorder.record_started_video is called via on_started callback, then
     record_completed_video is called after generate_video returns."""
@@ -199,6 +187,8 @@ def test_t2v_records_started_then_completed(tmp_path: Path) -> None:
         from gflow_cli.api.client import FlowApiClient
 
         fake_client = MagicMock(spec=FlowApiClient)
+
+        fake_client.create_project = AsyncMock(return_value=ProjectInfo(project_id="p1", title="t"))
         fake_client.generate_video = fake_generate_video
         mock_enter.return_value = fake_client
 
@@ -218,6 +208,52 @@ def test_t2v_records_started_then_completed(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # --json output (mirrors the image json output tests).
 # ---------------------------------------------------------------------------
+
+
+def test_a_retirement_warning_reaches_stderr_and_leaves_json_stdout_clean(
+    tmp_path: Path,
+) -> None:
+    """#1375: the warning the video chokepoint logs during a run goes to stderr through the
+    CLI's own logging set-up (``gflow`` main), and ``--json`` stdout stays one JSON document."""
+    import json as _json
+    from datetime import date
+
+    from gflow_cli.api.model_catalog import warn_if_retiring
+    from gflow_cli.api.video import VideoModel, VideoResult, VideoStatus
+    from gflow_cli.cli import main
+
+    saved = tmp_path / "m1.mp4"
+    saved.touch()
+
+    async def fake_generate_video(*, req, **_):
+        warn_if_retiring(VideoModel.VEO_3_1_FAST, today=date(2026, 12, 4))  # as the chokepoint does
+        return VideoResult(
+            status=VideoStatus(media_id="m1", status="MEDIA_GENERATION_STATUS_SUCCESSFUL"),
+            local_path=saved,
+            project_id="p1",
+        )
+
+    runner = CliRunner()
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.data.recorder.OperationRecorder.open", return_value=FakeVideoRecorder()),
+        patch("gflow_cli.api.client.FlowApiClient.__aenter__", new_callable=AsyncMock) as enter,
+        patch("gflow_cli.api.client.FlowApiClient.__aexit__", new_callable=AsyncMock),
+    ):
+        from gflow_cli.api.client import FlowApiClient
+
+        fake_client = MagicMock(spec=FlowApiClient)
+
+        fake_client.create_project = AsyncMock(return_value=ProjectInfo(project_id="p1", title="t"))
+        fake_client.generate_video = fake_generate_video
+        enter.return_value = fake_client
+        result = runner.invoke(main, ["video", "t2v", "a sunset", "--model", "veo-fast", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert _json.loads(result.stdout)["media_id"] == "m1"  # one clean JSON document
+    assert "model.retiring" in result.stderr
+    assert "model.retiring" not in result.stdout
 
 
 def test_t2v_json_emits_clean_machine_readable_result(tmp_path: Path) -> None:
@@ -263,6 +299,8 @@ def test_t2v_json_emits_clean_machine_readable_result(tmp_path: Path) -> None:
         from gflow_cli.api.client import FlowApiClient
 
         fake_client = MagicMock(spec=FlowApiClient)
+
+        fake_client.create_project = AsyncMock(return_value=ProjectInfo(project_id="p1", title="t"))
         fake_client.generate_video = fake_generate_video
         mock_enter.return_value = fake_client
 
@@ -333,6 +371,8 @@ def test_t2v_json_failed_gen_emits_exactly_one_payload(tmp_path: Path) -> None:
         from gflow_cli.api.client import FlowApiClient
 
         fake_client = MagicMock(spec=FlowApiClient)
+
+        fake_client.create_project = AsyncMock(return_value=ProjectInfo(project_id="p1", title="t"))
         fake_client.generate_video = fake_generate_video
         mock_enter.return_value = fake_client
 
@@ -413,6 +453,8 @@ def test_t2v_records_cloud_storage_info_for_downloaded_video(tmp_path: Path) -> 
         from gflow_cli.api.client import FlowApiClient
 
         fake_client = MagicMock(spec=FlowApiClient)
+
+        fake_client.create_project = AsyncMock(return_value=ProjectInfo(project_id="p1", title="t"))
         fake_client.generate_video = fake_generate_video
         mock_enter.return_value = fake_client
 
@@ -446,7 +488,7 @@ def test_r2v_rejects_over_cap_for_veo_fast(tmp_path: Path) -> None:
     ):
         result = runner.invoke(video, args)
     assert result.exit_code == 2, result.output
-    assert "at most 3 reference image" in result.output
+    assert "at most 3 reference" in result.output
     assert "got 4" in result.output
 
 
@@ -464,6 +506,69 @@ def test_r2v_rejects_quality_model(tmp_path: Path) -> None:
         )
     assert result.exit_code == 2, result.output
     assert "does not support R2V" in result.output
+
+
+@pytest.mark.parametrize(
+    ("images", "characters"), [(0, 4), (2, 2)], ids=["characters-only", "mixed"]
+)
+def test_r2v_cap_counts_images_and_characters(images: int, characters: int, tmp_path: Path) -> None:
+    """veo-lite takes 3 references, images and characters together: exit 2, not exit 1."""
+    args = ["r2v", "a prompt", "--model", "veo-lite"]
+    for i in range(images):
+        p = tmp_path / f"r{i}.png"
+        p.write_bytes(b"\x89PNG\r\n\x1a\n")
+        args += ["--ref", str(p)]
+    for i in range(characters):
+        args += ["--reference-entity", f"e{i}", "--reference-entity-name", f"N{i}"]
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._run_r2v", new_callable=AsyncMock) as mock_run,
+    ):
+        result = CliRunner().invoke(video, args)
+    assert result.exit_code == 2, result.output
+    assert "at most 3 references (images + characters); got 4" in result.output
+    mock_run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [[], ["--reference-entity-name", "Bob"]],
+    ids=["nothing", "name-without-id"],
+)
+def test_r2v_without_ref_or_entity_is_a_usage_error(extra: list[str], tmp_path: Path) -> None:
+    """#1213: r2v needs --ref or --reference-entity (the MCP twin's rule); exit 2, no run."""
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._run_r2v", new_callable=AsyncMock) as mock_run,
+    ):
+        result = CliRunner().invoke(video, ["r2v", "a prompt", *extra])
+    assert result.exit_code == 2, result.output
+    assert "--ref" in result.output
+    assert "--reference-entity" in result.output
+    mock_run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("ids", "names"), [(["e1"], ["Bob"]), (["e1", "e2"], ["Bob", "Ana"])], ids=["one", "several"]
+)
+def test_r2v_runs_with_only_a_character(ids: list[str], names: list[str], tmp_path: Path) -> None:
+    """#1213: a saved character alone is a reference; r2v runs with no --ref."""
+    args = ["r2v", "a knight", "--model", "veo-fast"]
+    for eid, name in zip(ids, names, strict=True):
+        args += ["--reference-entity", eid, "--reference-entity-name", name]
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._run_r2v", new_callable=AsyncMock) as mock_run,
+    ):
+        result = CliRunner().invoke(video, args)
+    assert result.exit_code == 0, result.output
+    kwargs = mock_run.await_args.kwargs
+    assert kwargs["refs"] == ()
+    assert kwargs["reference_entities"] == tuple(ids)
+    assert kwargs["reference_entity_names"] == tuple(names)
 
 
 def test_r2v_accepts_seven_refs_for_omni_flash(tmp_path: Path) -> None:
@@ -728,6 +833,7 @@ def test_i2v_initial_frame_flag(tmp_path: Path) -> None:
             ["i2v", "--initial-frame", str(start), "slow push-in"],
         )
     assert result.exit_code == 0, result.output
+    assert result.stderr == ""
     assert captured["request"].start_image == start  # type: ignore[attr-defined]
     assert captured["request"].prompt == "slow push-in"  # type: ignore[attr-defined]
 
@@ -755,8 +861,204 @@ def test_i2v_initial_frame_takes_precedence_over_positional(tmp_path: Path) -> N
             ["i2v", str(positional_img), "--initial-frame", str(flag_img), "motion prompt"],
         )
     assert result.exit_code == 0, result.output
+    assert "initial-frame" in result.stderr
+    assert str(flag_img) in result.stderr
+    assert str(positional_img) in result.stderr
     assert captured["request"].start_image == flag_img  # type: ignore[attr-defined]
     assert captured["request"].prompt == "motion prompt"  # type: ignore[attr-defined]
+
+
+def _i2v_with_one_positional(tmp_path: Path, positional: str) -> tuple[Any, list[object]]:
+    (tmp_path / "frame.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    sent: list[object] = []
+
+    async def _capture(request: object, **_kwargs: object) -> None:
+        sent.append(request)
+
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._generate_and_report", new=_capture),
+    ):
+        result = CliRunner().invoke(video, ["i2v", "--initial-frame", "frame.png", positional])
+    return result, sent
+
+
+@pytest.mark.parametrize("image", ["hero.png", "anim.gif", "550e8400-e29b-41d4-a716-446655440000"])
+def test_i2v_refuses_an_image_where_the_prompt_should_be(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str
+) -> None:
+    """A forgotten PROMPT used to bill a clip whose prompt was the file name."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "hero.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (tmp_path / "anim.gif").write_bytes(b"GIF89a")
+    result, sent = _i2v_with_one_positional(tmp_path, image)
+    assert result.exit_code == 2, result.output
+    assert f"PROMPT is missing: {image}" in result.stderr
+    assert sent == []
+
+
+def test_i2v_refuses_a_second_image_where_the_prompt_should_be(tmp_path: Path) -> None:
+    """``i2v hero.png frame.png`` names two images and no PROMPT."""
+    for name in ("hero.png", "frame.png"):
+        (tmp_path / name).write_bytes(b"\x89PNG\r\n\x1a\n")
+    with patch("gflow_cli.cli_video._generate_and_report", side_effect=AssertionError("billed")):
+        result = CliRunner().invoke(
+            video, ["i2v", str(tmp_path / "hero.png"), str(tmp_path / "frame.png")]
+        )
+    assert result.exit_code == 2, result.output
+    assert "PROMPT is missing" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "slow pan",
+        "day/night. take v2",
+        "missing.png",
+        "folder.png",
+        "notes.txt",
+        "pan " * 2000 + ".png",
+    ],
+    ids=["words", "slash-and-dot", "no-such-file", "folder", "text-file", "very-long"],
+)
+def test_i2v_keeps_a_prompt_that_is_not_an_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "folder.png").mkdir()
+    (tmp_path / "notes.txt").write_text("x", encoding="utf-8")
+    result, sent = _i2v_with_one_positional(tmp_path, prompt)
+    assert result.exit_code == 0, result.output
+    assert sent[0].prompt == prompt  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("flag", [None, "absolute", "./frame.png"])
+def test_i2v_no_ignored_image_warning_without_distinct_conflicting_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    image = tmp_path / "frame.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    async def _capture(request: object, **_kwargs: object) -> None:
+        return None
+
+    args = ["i2v", str(image), "motion prompt"]
+    if flag:
+        args[2:2] = ["--initial-frame", str(image) if flag == "absolute" else flag]
+    runner = CliRunner()
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._generate_and_report", new=_capture),
+    ):
+        result = runner.invoke(video, args)
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("ignored", ["550e8400-e29b-41d4-a716-446655440000", "loop.png"])
+def test_i2v_warns_for_an_ignored_positional_that_is_not_the_selected_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignored: str
+) -> None:
+    """A media id is not the local file of that name, and a symlink loop must not stop the run."""
+    monkeypatch.chdir(tmp_path)
+    if ignored == "loop.png":
+        try:
+            Path(ignored).symlink_to(ignored)
+        except OSError:
+            pytest.skip("creating a symlink needs a privilege here")
+        selected = tmp_path / "frame.png"
+    else:
+        selected = tmp_path / ignored
+    selected.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    async def _capture(_request: object, **_kwargs: object) -> None:
+        return None
+
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._generate_and_report", new=_capture),
+    ):
+        result = CliRunner().invoke(
+            video, ["i2v", ignored, "motion prompt", "--initial-frame", str(selected)]
+        )
+    assert result.exit_code == 0, result.output
+    assert f"Warning: ignoring {ignored};" in result.stderr
+
+
+@pytest.mark.parametrize("case", ["media-id-case", "hard-link", "unreadable-positional"])
+def test_i2v_override_warning_tolerates_case_and_unreadable_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """One media id in two cases is one image; an unreadable ignored argument stops nothing."""
+    selected = tmp_path / "frame.png"
+    selected.write_bytes(b"\x89PNG\r\n\x1a\n")
+    if case == "media-id-case":
+        positional = "550e8400-e29b-41d4-a716-446655440000"
+        flag = positional.upper()
+    elif case == "hard-link":
+        os.link(selected, tmp_path / "alias.png")
+        positional, flag = str(tmp_path / "alias.png"), str(selected)
+    else:
+        positional, flag = "unreadable.png", str(selected)
+
+        def _samefile(_first: str, _second: str) -> bool:
+            raise OSError(6, "invalid handle")
+
+        monkeypatch.setattr(os.path, "samefile", _samefile)
+
+    async def _capture(_request: object, **_kwargs: object) -> None:
+        return None
+
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._generate_and_report", new=_capture),
+    ):
+        result = CliRunner().invoke(
+            video, ["i2v", positional, "motion prompt", "--initial-frame", flag]
+        )
+    assert result.exit_code == 0, result.output
+    assert ("Warning: ignoring" in result.stderr) is (case == "unreadable-positional")
+
+
+def test_i2v_initial_frame_warning_keeps_json_stdout_clean(tmp_path: Path) -> None:
+    import json
+
+    import click
+
+    flag_img = tmp_path / "start.png"
+    positional_img = tmp_path / "hero.png"
+    flag_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    positional_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    async def _capture(_request: object, **_kwargs: object) -> None:
+        click.echo('{"ok": true}')
+
+    runner = CliRunner()
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._generate_and_report", new=_capture),
+    ):
+        result = runner.invoke(
+            video,
+            [
+                "i2v",
+                str(positional_img),
+                "--initial-frame",
+                str(flag_img),
+                "motion prompt",
+                "--json",
+            ],
+        )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"ok": True}
+    assert str(flag_img) in result.stderr
+    assert str(positional_img) in result.stderr
 
 
 def test_i2v_project_name_flag_reaches_the_request(tmp_path: Path) -> None:
@@ -830,6 +1132,7 @@ def test_media_picker_metadata_ignores_unknown_and_unnamed_assets(
             if media_id == "uuid-unnamed":
                 return SimpleNamespace(
                     kind=AssetKind.IMAGE,
+                    flow_project_id=None,
                     metadata_json={},
                     local_files=[],
                 )
@@ -839,6 +1142,7 @@ def test_media_picker_metadata_ignores_unknown_and_unnamed_assets(
     monkeypatch.setattr(cli_video, "DataRepository", _FakeRepo)
 
     assert cli_video._media_picker_metadata(["uuid-unnamed", "uuid-unknown", None], "ffroliva") == (
+        {},
         {},
         {},
     )
@@ -854,13 +1158,13 @@ def test_media_picker_metadata_swallows_catalog_errors(
 
     monkeypatch.setattr(cli_video.DataStore, "open", staticmethod(_boom))
 
-    assert cli_video._media_picker_metadata(["uuid-1"], "ffroliva") == ({}, {})
+    assert cli_video._media_picker_metadata(["uuid-1"], "ffroliva") == ({}, {}, {})
 
 
 def test_media_picker_metadata_resolves_names_per_uuid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each frame UUID carries its own catalog name into picker search."""
+    """Each frame UUID carries its own catalog name and project id into picker search."""
     from gflow_cli import cli_video
 
     class _FakeStore:
@@ -885,6 +1189,7 @@ def test_media_picker_metadata_resolves_names_per_uuid(
                 if name is None
                 else SimpleNamespace(
                     kind=AssetKind.IMAGE,
+                    flow_project_id="proj-1" if media_id == "uuid-start" else "proj-2",
                     metadata_json={"display_name": name},
                     local_files=[],
                 )
@@ -893,7 +1198,7 @@ def test_media_picker_metadata_resolves_names_per_uuid(
     monkeypatch.setattr(cli_video.DataStore, "open", staticmethod(lambda _p: _FakeStore()))
     monkeypatch.setattr(cli_video, "DataRepository", _FakeRepo)
 
-    names, local_paths = cli_video._media_picker_metadata(
+    names, local_paths, project_ids = cli_video._media_picker_metadata(
         ["uuid-start", "uuid-end", "uuid-unknown", None], "ffroliva"
     )
 
@@ -902,6 +1207,7 @@ def test_media_picker_metadata_resolves_names_per_uuid(
         "uuid-end": "Brass key on wooden bench",
     }
     assert local_paths == {}
+    assert project_ids == {"uuid-start": "proj-1", "uuid-end": "proj-2"}
 
 
 def test_media_picker_metadata_filters_non_images_and_stale_files(
@@ -922,6 +1228,7 @@ def test_media_picker_metadata_filters_non_images_and_stale_files(
     def _asset(kind: AssetKind, path: Path) -> SimpleNamespace:
         return SimpleNamespace(
             kind=kind,
+            flow_project_id=None,
             metadata_json={},
             local_files=[
                 SimpleNamespace(
@@ -943,6 +1250,7 @@ def test_media_picker_metadata_filters_non_images_and_stale_files(
                 "uuid-image": _asset(AssetKind.IMAGE, valid),
                 "uuid-mutated": SimpleNamespace(
                     kind=AssetKind.IMAGE,
+                    flow_project_id=None,
                     metadata_json={},
                     local_files=[
                         SimpleNamespace(
@@ -963,7 +1271,7 @@ def test_media_picker_metadata_filters_non_images_and_stale_files(
 
     assert cli_video._media_picker_metadata(
         ["uuid-image", "uuid-mutated", "uuid-stale", "uuid-video", None], "default"
-    ) == ({}, {"uuid-image": (valid, hashlib.sha256(valid.read_bytes()).hexdigest())})
+    ) == ({}, {"uuid-image": (valid, hashlib.sha256(valid.read_bytes()).hexdigest())}, {})
 
 
 def test_i2v_uuid_frame_gets_catalog_display_name(tmp_path: Path) -> None:
@@ -988,6 +1296,7 @@ def test_i2v_uuid_frame_gets_catalog_display_name(tmp_path: Path) -> None:
             return_value=(
                 {uuid_ref: "Brass key on marble surface"},
                 {uuid_ref: (recorded, digest)},
+                {},
             ),
         ) as names,
     ):
@@ -1024,7 +1333,7 @@ def test_i2v_unnamed_uuid_preserves_identity_and_recorded_fallback(tmp_path: Pat
         patch("gflow_cli.cli_video._generate_and_report", new=_capture),
         patch(
             "gflow_cli.cli_video._media_picker_metadata",
-            return_value=({}, {uuid_ref: (recorded, digest)}),
+            return_value=({}, {uuid_ref: (recorded, digest)}, {}),
         ),
     ):
         result = runner.invoke(
@@ -1038,6 +1347,50 @@ def test_i2v_unnamed_uuid_preserves_identity_and_recorded_fallback(tmp_path: Pat
     assert request.start_image_ref_id == uuid_ref  # type: ignore[attr-defined]
     assert request.start_image_ref_local_path == recorded  # type: ignore[attr-defined]
     assert request.start_image_ref_local_sha256 == digest  # type: ignore[attr-defined]
+
+
+def test_i2v_uuid_frame_marks_in_project_from_catalog(tmp_path: Path) -> None:
+    """#1542: CLI marks Start/End UUID frames in_project when catalog project matches --project."""
+    captured: dict[str, object] = {}
+
+    async def _capture(request: object, **_kwargs: object) -> None:
+        captured["request"] = request
+
+    start_uuid = "11111111-1111-4111-8111-111111111111"
+    end_uuid = "22222222-2222-4222-8222-222222222222"
+    target_project = "f6caf027-aaaa-4111-8111-111111111111"
+    other_project = "99999999-bbbb-4111-8111-111111111111"
+    runner = CliRunner()
+    with (
+        patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
+        patch("gflow_cli.cli_video._make_provider_dir", return_value=tmp_path),
+        patch("gflow_cli.cli_video._generate_and_report", new=_capture),
+        patch(
+            "gflow_cli.cli_video._media_picker_metadata",
+            return_value=(
+                {start_uuid: "Stone corridor", end_uuid: "Warm lamp"},
+                {},
+                {start_uuid: target_project, end_uuid: other_project},
+            ),
+        ),
+    ):
+        result = runner.invoke(
+            video,
+            [
+                "i2v",
+                "--initial-frame",
+                start_uuid,
+                "--end-frame",
+                end_uuid,
+                "pan",
+                "--project",
+                target_project,
+            ],
+        )
+    assert result.exit_code == 0, result.output
+    req = captured["request"]
+    assert req.start_image_ref_in_project is True  # type: ignore[attr-defined]
+    assert req.end_image_ref_in_project is False  # type: ignore[attr-defined]
 
 
 def test_i2v_no_image_raises_usage_error(tmp_path: Path) -> None:
@@ -1411,6 +1764,10 @@ class TestVideoProjectFlag:
             from gflow_cli.api.client import FlowApiClient
 
             fake_client = MagicMock(spec=FlowApiClient)
+
+            fake_client.create_project = AsyncMock(
+                return_value=ProjectInfo(project_id="p1", title="t")
+            )
             fake_client.generate_video = fake_generate_video
             mock_enter.return_value = fake_client
 
@@ -1729,7 +2086,7 @@ class TestDurationCapabilityGuard:
 def test_output_rejects_an_existing_directory_before_generating(tmp_path: Path, sub: str) -> None:
     """`-o <existing dir>` must fail at parse time, not after a paid generation.
 
-    `_relocate_video_output` calls `Path.replace()` onto the target, which raises
+    `relocate_video_output` calls `Path.replace()` onto the target, which raises
     `PermissionError: [WinError 5]` when the target is a directory. That happens
     AFTER Flow has rendered and billed the clip, so it surfaced as a bare
     "Unexpected error" exit 1 and left the paid mp4 orphaned under a UUID name at
@@ -1793,3 +2150,29 @@ def test_i2v_omni12_end_frame_above_10s_is_a_usage_error_before_upload(tmp_path:
     assert result.exit_code == 2, result.output
     assert "end frame" in result.output and "1178" in result.output
     assert called == []
+
+
+def test_i2v_rejects_gemini_id_before_rewriting_tool_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gflow_cli import cli_video
+
+    calls: list[str] = []
+
+    def refuse(ids, *, route):
+        calls.extend(ids)
+        from gflow_cli.errors import ConfigurationError
+
+        raise ConfigurationError(detail="Gemini media refused")
+
+    monkeypatch.setattr(cli_video, "refuse_provider_media", refuse)
+    monkeypatch.setattr(
+        cli_video, "apply_tool_option", lambda *_a, **_kw: pytest.fail("prompt was rewritten")
+    )
+    result = CliRunner().invoke(
+        video,
+        ["i2v", "00000000-0000-4000-8000-0000000000aa", "move", "--tool", "creative-director"],
+    )
+    assert result.exit_code == 11, result.output
+    assert "Gemini media refused" in result.output
+    assert calls == ["00000000-0000-4000-8000-0000000000aa"]

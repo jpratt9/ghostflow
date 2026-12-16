@@ -2,9 +2,13 @@
 
 Brew-doctor philosophy: diagnose, never heal. Every check inspects local
 state (catalog DB, environment, auth files) and reports a :class:`Finding`;
-nothing is migrated, repaired, or written. One check is not local:
+nothing is migrated, repaired, or written. Two checks are not local, and send
+nothing while the direct read is disabled or a proxy is configured:
 ``auth.wire_read`` sends one GET and one POST to flow.google.com for the
-default profile (``flow_wire.health``), unless the direct read is disabled.
+default profile (``flow_wire.health``), and ``models.catalog_drift`` one more
+POST (``HTrJv``, Flow's model catalog, #1550). The opt-in ``composer.served``
+(``--composer PROJECT_ID``, #1386) opens the profile's browser on one project page and
+reads which composer rendered, clicking nothing on the project page.
 All DB access goes through :meth:`DataStore.open_readonly`, and every check
 runs inside a guard that
 converts unexpected exceptions into a "fail" finding — doctor must never
@@ -32,9 +36,10 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 from collections import Counter
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -42,10 +47,21 @@ import structlog
 
 # _cli_helpers is imported as a module (not `from ... import safe_path_text`)
 # so tests patching gflow_cli._cli_helpers.safe_path_text reach this layer.
-from gflow_cli import _cli_helpers, browser_manager, profile_store
-from gflow_cli.api import flow_wire
+from gflow_cli import _cli_helpers, browser_manager, paths, profile_store
+from gflow_cli.api import flow_wire, model_catalog
 from gflow_cli.data.store import DataStore, inspect_schema
-from gflow_cli.errors import DataStoreError
+from gflow_cli.errors import (
+    ConfigurationError,
+    DataStoreError,
+    GFlowError,
+    NetworkError,
+    RateLimitError,
+    SecurityError,
+)
+from gflow_cli.redaction import redact_sensitive_text
+from gflow_cli.services import config_store
+from gflow_cli.services import model_catalog as model_catalog_svc
+from gflow_cli.services.image_ports import GEMINI_PROFILE
 
 if TYPE_CHECKING:
     import sqlite3
@@ -58,6 +74,9 @@ log = structlog.get_logger(__name__)
 Severity = Literal["pass", "info", "warn", "fail"]
 
 _WIRE_READ = "auth.wire_read"
+_MODEL_CATALOG = "models.catalog_drift"
+_BROWSER_BINARY = "env.browser_binary"
+_UNKNOWN_KEYS = "env.unknown_keys"
 
 #: Frozen v1 check inventory — mirrored by tests/fixtures/doctor_env.py.
 CHECK_IDS: tuple[str, ...] = (
@@ -70,13 +89,28 @@ CHECK_IDS: tuple[str, ...] = (
     "queue.stuck_processing",
     "env.deprecated_vars",
     "env.browsers_missing",
+    _BROWSER_BINARY,
     "env.browser_proxy",
+    "env.gemini_api",
+    _UNKNOWN_KEYS,
     "auth.files_present",
     _WIRE_READ,
+    _MODEL_CATALOG,
 )
 
 _STUCK_THRESHOLD = timedelta(hours=24)
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_NO_CATALOG_DB_SUMMARY = "no catalog database yet (created on first generation or sync)"
+_DB_REQUIRED_CHECKS = frozenset(
+    {
+        "catalog.display_name_missing",
+        "catalog.local_file_missing",
+        "catalog.sha256_null",
+        "db.migration_drift",
+        "operations.stuck_started",
+        "queue.stuck_processing",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -156,9 +190,12 @@ def _profile_suffix(counts: Counter[str]) -> str:
 
 def _check_display_name_missing(conn: sqlite3.Connection, settings: Settings) -> list[Finding]:
     rows = conn.execute(
-        "SELECT id, profile_name FROM assets WHERE metadata_json IS NULL"
+        "SELECT id, profile_name FROM assets WHERE (metadata_json IS NULL"
         " OR json_extract(metadata_json, '$.display_name') IS NULL"
-        " OR json_extract(metadata_json, '$.display_name') = ''",
+        " OR json_extract(metadata_json, '$.display_name') = '')"
+        # The Gemini API gives no name, and `data sync --names` cannot fetch one.
+        " AND profile_name != ?",
+        (GEMINI_PROFILE,),
     ).fetchall()
     if not rows:
         return []
@@ -311,6 +348,8 @@ def _check_wal_state(
     conn: sqlite3.Connection | None,
     stale_sidecars: tuple[str, ...],
     header_is_wal: bool | None,
+    *,
+    db_absent: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
     # Sidecar presence is sampled BEFORE the read-only open. For a WAL-mode
@@ -328,6 +367,8 @@ def _check_wal_state(
                 "close other gflow processes, then re-run: gflow doctor",
             )
         )
+    if db_absent and not findings:
+        return [_finding("db.wal_state", "info", _NO_CATALOG_DB_SUMMARY)]
     if conn is not None:
         # quick_check, never integrity_check — same corruption coverage minus
         # the expensive index-content scan.
@@ -406,22 +447,28 @@ def _check_deprecated_vars(settings: Settings) -> list[Finding]:
     successors = {
         "GFLOW_CLI_PREFER_CLASSIC": "GFLOW_CLI_UI_MODE",
         "GFLOW_CLI_FORCE_AGENT_UI": "GFLOW_CLI_UI_MODE",
+        "GFLOW_CLI_HEADLESS": "GFLOW_CLI_BROWSER_VISIBILITY",
         "GEMINI_API_KEY": None,
     }
-    findings = [
-        _finding(
-            "env.deprecated_vars",
-            "warn",
-            f"deprecated environment variable {var} is set",
-            f"unset {var} and use {successor} instead"
-            if successor
-            else f"unset {var} (no longer read by gflow-cli)",
-        )
-        for var, successor in successors.items()
-        if os.environ.get(var)
-    ]
-    env_db = os.environ.get("GFLOW_CLI_DB_PATH")
-    if env_db and Path(env_db).expanduser().resolve() != settings.resolved_db_path().resolve():
+    findings: list[Finding] = []
+    for var, successor in successors.items():
+        if os.environ.get(var):
+            if var == "GFLOW_CLI_HEADLESS":
+                remediation = f"unset {var} and use {successor} instead (false now means auto)"
+            elif successor:
+                remediation = f"unset {var} and use {successor} instead"
+            else:
+                remediation = f"unset {var} (no longer read by gflow-cli)"
+            findings.append(
+                _finding(
+                    "env.deprecated_vars",
+                    "warn",
+                    f"deprecated environment variable {var} is set",
+                    remediation,
+                )
+            )
+    env_db = paths.env_db_path()
+    if env_db and env_db.expanduser().resolve() != settings.resolved_db_path().resolve():
         findings.append(
             _finding(
                 "env.deprecated_vars",
@@ -434,9 +481,30 @@ def _check_deprecated_vars(settings: Settings) -> list[Finding]:
     return findings
 
 
-def _check_browsers_missing() -> list[Finding]:
+def _check_browsers_missing(settings: Settings) -> list[Finding]:
+    # A configured binary is what every launch uses, so Playwright's bundled build is not
+    # needed and telling the user to download it would be advice for a browser they do not
+    # run (CHROME_BINARY).
     if browser_manager.installed_chromium_version() is not None:
         return []
+    try:
+        if browser_manager.configured_browser_binary() is not None:
+            return []
+    except ConfigurationError:
+        # `env.browser_binary` reports the bad value and what to do about it; recommending
+        # a bundled Chromium download here would contradict it, and it cannot repair an
+        # override that names a missing file. The check still runs (no exception reaches
+        # the runner's guard), it just has nothing of its own to add.
+        return []
+    if _is_gemini_only(settings):
+        return [
+            _finding(
+                "env.browsers_missing",
+                "info",
+                "Playwright Chromium is not installed; only Flow needs it",
+                "playwright install chromium",
+            )
+        ]
     return [
         _finding(
             "env.browsers_missing",
@@ -445,6 +513,23 @@ def _check_browsers_missing() -> list[Finding]:
             "playwright install chromium",
         )
     ]
+
+
+def _check_browser_binary() -> list[Finding]:
+    """Report CHROME_BINARY: the browser every launch drives when it is set."""
+    try:
+        binary = browser_manager.configured_browser_binary()
+    except ConfigurationError as exc:
+        return [_finding(_BROWSER_BINARY, "warn", str(exc), "point it at a browser")]
+    if binary is None:
+        return [
+            _finding(
+                _BROWSER_BINARY,
+                "pass",
+                "no browser binary configured (CHROME_BINARY)",
+            )
+        ]
+    return [_finding(_BROWSER_BINARY, "info", f"browser binary {binary}")]
 
 
 def _check_browser_proxy(settings: Settings) -> list[Finding]:
@@ -463,8 +548,69 @@ def _check_browser_proxy(settings: Settings) -> list[Finding]:
     ]
 
 
-def _check_auth_files_present() -> list[Finding]:
+def _has_gemini_key(settings: Settings) -> bool:
+    key = settings.gemini_media_api_key
+    return key is not None and bool(key.get_secret_value())
+
+
+def _is_gemini_only(settings: Settings) -> bool:
+    """A Gemini key and no Flow profile: what only Flow needs is not a finding to act on."""
+    return _has_gemini_key(settings) and not profile_store.list_profiles()
+
+
+def _check_gemini_api(settings: Settings) -> list[Finding]:
+    """Offline: whether the Gemini API image key is set and interactions are stored."""
+    has_key = _has_gemini_key(settings)
+    storage = "on" if settings.gemini_store else "off"
+    return [
+        _finding(
+            "env.gemini_api",
+            "info" if has_key else "pass",
+            f"Gemini API: {'key set' if has_key else 'no key set'}"
+            f" (GFLOW_CLI_GEMINI_MEDIA_API_KEY), interaction storage {storage}",
+        )
+    ]
+
+
+def _check_unknown_keys() -> list[Finding]:
+    """Flag gflow-looking keys in either .env file that nothing reads (#1726), plus
+    ``GFLOW_CLI_HOME`` in ``<home>/.env`` (#1746); names only."""
+    local = config_store.env_paths()[1]
+    findings = [
+        _finding(
+            _UNKNOWN_KEYS,
+            "warn",
+            f"unknown key {key} in {_cli_helpers.safe_path_text(Path(path))}",
+            f"correct its spelling (`gflow config list --all` lists the keys) or remove it: "
+            f"gflow config unset {shlex.quote(key)}{' --local' if Path(path) == local else ''}",
+        )
+        for key, path in config_store.unknown_keys()
+    ]
+    home_env = config_store.ineffective_home_env_path()
+    if home_env is not None:
+        findings.append(
+            _finding(
+                _UNKNOWN_KEYS,
+                "warn",
+                f"GFLOW_CLI_HOME in {_cli_helpers.safe_path_text(home_env)} has no effect"
+                " (the home is resolved before that file is read)",
+                "remove it with `gflow config unset GFLOW_CLI_HOME`; set GFLOW_CLI_HOME"
+                " in the environment or ./.env (--local) instead",
+            )
+        )
+    return findings
+
+
+def _check_auth_files_present(settings: Settings) -> list[Finding]:
     profiles = profile_store.list_profiles()
+    if _is_gemini_only(settings):
+        return [
+            _finding(
+                "auth.files_present",
+                "info",
+                "no Flow auth profiles; image generation with --provider gemini needs none",
+            )
+        ]
     if not profiles:
         return [
             _finding(
@@ -496,37 +642,167 @@ _WIRE_HINTS = {
     "disabled": "the direct read is off (GFLOW_CLI_WIRE_READS=0, or the macOS default);"
     " credits read through the browser",
     "proxy_configured": "the direct read is skipped while a proxy is configured"
-    " (GFLOW_CLI_BROWSER_PROXY, or an environment/system proxy); credits read through the"
-    " browser",
+    " (GFLOW_CLI_BROWSER_PROXY, or an environment/system proxy); credits and media trash"
+    " read through the browser",
     "throttled": "Flow is throttling this account; wait a minute, then re-run: gflow doctor",
+    "account_mismatch": "a failed `gflow auth login --account` marked this profile, and every"
+    " command refuses it (exit 38); sign in as the required account with: gflow auth login"
+    " --account <email>",
 }
+
+
+def _default_profile(profile: str | None = None) -> tuple[str | None, str]:
+    """The profile to probe (``profile``, else the default), or ``None`` and a hint."""
+    try:
+        return profile_store.resolve_profile(profile), ""
+    except profile_store.NoProfilesError:
+        return None, "create one with: gflow auth login"
+    except profile_store.NoDefaultProfileError:
+        return None, "set a default with: gflow auth use <name>"
 
 
 def _check_wire_read(settings: Settings) -> list[Finding]:
     """The direct credit read's health for the default profile (G6, #1229).
 
-    Only ``accepted`` passes; every other status is ``info``, never flipping exit 33: the
+    Only ``accepted`` passes; ``account_mismatch`` warns (exit 33), because every command
+    refuses that profile (#773). Every other status is ``info``, never flipping exit 33: the
     browser read still answers in each, and a state that follows from Chrome being open, the
     network, or a deliberate setting is not a defect. Status and build label only.
     """
-    hint = ""
-    try:
-        name = profile_store.resolve_profile(None)
-    except profile_store.NoProfilesError:
-        status, build, hint = "no_profile", None, "create one with: gflow auth login"
-    except profile_store.NoDefaultProfileError:
-        status, build, hint = "no_profile", None, "set a default with: gflow auth use <name>"
+    name, hint = _default_profile()
+    if name is None:
+        status, build = "no_profile", None
     else:
         result = asyncio.run(flow_wire.health(settings.profile_subdir(name), settings))
         status, build = str(result["status"]), result["build"]
     summary = f"status={status} build={build or 'unknown'} (direct credits read, default profile)"
     if status == "accepted":
         return [_finding(_WIRE_READ, "pass", summary)]
+    if status == "account_mismatch":  # #773: the profile is refused, not degraded
+        return [_finding(_WIRE_READ, "warn", summary, _WIRE_HINTS[status])]
     hint = hint or _WIRE_HINTS.get(
         status,
         "credits fall back to the browser read; for details re-run with GFLOW_CLI_LOG_LEVEL=DEBUG",
     )
     return [_finding(_WIRE_READ, "info", summary, hint)]
+
+
+_CATALOG_HINTS = {
+    **_WIRE_HINTS,
+    "disabled": "the direct read is off (GFLOW_CLI_WIRE_READS=0, or the macOS default);"
+    " set GFLOW_CLI_WIRE_READS=1 to compare Flow's model catalog",
+    "proxy_configured": "the direct read is skipped while a proxy is configured"
+    " (GFLOW_CLI_BROWSER_PROXY, or an environment/system proxy); the model catalog is not"
+    " compared",
+}
+
+
+def check_model_catalog(
+    settings: Settings, profile: str | None = None, *, today: date | None = None
+) -> list[Finding]:
+    """Flow's live model catalog against gflow's mapping (#1550), read for ``profile``.
+
+    At most one shell GET and one ``HTrJv`` POST under the direct read's rules (default profile
+    unless named; the nightly canary names its own). ``warn`` only for a
+    :attr:`model_catalog.Drift.BREAK`; any other difference is ``info``, since no user can act
+    on it. A catalog that could not be read is ``info``: nothing was compared.
+    """
+    if not settings.wire_reads:
+        reason = "direct reads are off (GFLOW_CLI_WIRE_READS=0, or the macOS default)"
+        return [_finding(_MODEL_CATALOG, "info", f"skipped: {reason}")]
+    name, hint = _default_profile(profile)
+    if name is None:
+        return [_finding(_MODEL_CATALOG, "info", "skipped: no profile to read with", hint)]
+    profile_dir = settings.profile_subdir(name)
+    try:
+        payload = asyncio.run(flow_wire.read_model_catalog(profile_dir))
+    except flow_wire.WireReadUnavailable as exc:
+        hint = _CATALOG_HINTS.get(exc.reason.value, "")
+        return [_finding(_MODEL_CATALOG, "info", f"skipped: catalog read {exc.reason}", hint)]
+    except (RateLimitError, NetworkError):
+        summary = "skipped: catalog read throttled"
+        return [_finding(_MODEL_CATALOG, "info", summary, _CATALOG_HINTS["throttled"])]
+    except SecurityError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - as flow_wire.health: report, never fail doctor
+        log.warning("doctor.catalog_read_unexpected", error_type=type(exc).__name__)
+        return [_finding(_MODEL_CATALOG, "info", "skipped: catalog read unexpected")]
+    families = model_catalog.parse_htrjv_families(payload)
+    model_catalog_svc.record_families(profile_dir, families)
+    diffs = model_catalog.classify_catalog(families, today=today or date.today())
+    if not diffs:
+        return [_finding(_MODEL_CATALOG, "pass", f"{len(families)} families, all mapped")]
+    lines = "; ".join(d.line for d in diffs)
+    # An unreadable cost is a catalog shape change, which a newer gflow fixes: not a price.
+    if all(
+        d.kind is model_catalog.Drift.PRICE and not d.line.endswith("unreadable") for d in diffs
+    ):
+        summary = (
+            f"Flow's credit prices changed ({lines}); --max-credits still caps by Flow's quote"
+        )
+        return [_finding(_MODEL_CATALOG, "info", summary)]
+    summary = f"{len(diffs)} difference(s) from gflow's model mapping: {lines}"
+    severity = "warn" if any(d.kind is model_catalog.Drift.BREAK for d in diffs) else "info"
+    update = "gflow may be behind Flow's model list; check for a newer gflow: gflow update --check"
+    return [_finding(_MODEL_CATALOG, severity, summary, update)]
+
+
+_COMPOSER = "composer.served"
+_COMPOSER_NOTES: dict[str, tuple[Severity, str]] = {
+    "classic": ("pass", ""),
+    "agent_mode": (
+        "info",
+        "Flow's agent mode is on; a run that needs the classic composer switches it off first",
+    ),
+    "agent_panel": (
+        "info",
+        "Flow's agent panel is open; a run that needs the classic composer closes it and"
+        " switches agent mode off first",
+    ),
+    "agent_only": (
+        "info",
+        "this load served the agent-only composer: text-to-image and text-to-video only;"
+        " see gflow capabilities",
+    ),
+    "unknown": (
+        "warn",
+        "no known composer rendered; ask the account owner to run"
+        " `gflow auth open --profile <name>`, open the project in that browser,"
+        " close it, then re-run: gflow doctor --composer PROJECT_ID",
+    ),
+}
+
+
+async def read_composer(settings: Settings, profile: str, project_id: str) -> str:
+    """The composer Flow serves ``profile`` on ``project_id``, no click on the page (#1386).
+
+    Opens the profile's browser under its lease. Shared by the CLI check and its MCP twin.
+    """
+    from gflow_cli.api.client import FlowApiClient  # noqa: PLC0415 - browser stack on demand
+
+    visibility = _cli_helpers.ui_surface_visibility(settings, "doctor composer")
+    async with FlowApiClient(
+        profile_dir=settings.profile_subdir(profile), visibility=visibility
+    ) as client:
+        return await client.read_composer(project_id)
+
+
+def check_composer(
+    settings: Settings, project_id: str, profile: str | None = None
+) -> list[Finding]:
+    """Opt-in (``--composer``): one finding naming the composer of one project page load."""
+    name, hint = _default_profile(profile)
+    if name is None:
+        return [_finding(_COMPOSER, "warn", "skipped: no profile to read with", hint)]
+    try:
+        verdict = asyncio.run(read_composer(settings, name, project_id))
+    except GFlowError as exc:
+        # A typed refusal (a missing project, a signed-out session, a locked profile, no
+        # display) names its own cause and remedy; "could not run, file an issue" would not.
+        summary = f"{exc.title}: {redact_sensitive_text(exc.detail or '')[:300]}"
+        return [_finding(_COMPOSER, "fail", summary, exc.remediation_hint or "")]
+    severity, note = _COMPOSER_NOTES[verdict]
+    return [_finding(_COMPOSER, severity, f"composer={verdict} (project {project_id})", note)]
 
 
 # ---------------------------------------------------------------------------
@@ -557,17 +833,40 @@ def _guarded(check_id: str, fn: Callable[[], list[Finding]]) -> list[Finding]:
     return results or [_finding(check_id, "pass", "ok")]
 
 
-def run_all(db_path: Path, settings: Settings) -> DoctorReport:
-    """Run every check read-only against ``db_path`` and the environment."""
+def _db_not_created(db_path: Path) -> bool:
+    """True only when ``db_path`` does not exist yet (not for dangling symlinks or EACCES)."""
+    try:
+        db_path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def run_all(
+    db_path: Path,
+    settings: Settings,
+    *,
+    composer_project: str | None = None,
+    profile: str | None = None,
+) -> DoctorReport:
+    """Run every check read-only against ``db_path`` and the environment.
+
+    ``composer_project`` adds the opt-in browser check ``composer.served`` (#1386), read with
+    ``profile`` (default: the default profile).
+    """
     stale_sidecars = tuple(
         suffix for suffix in ("-wal", "-shm") if db_path.with_name(db_path.name + suffix).exists()
     )
-    header_is_wal = _db_header_is_wal(db_path)
+    db_absent = _db_not_created(db_path)
+    header_is_wal = None if db_absent else _db_header_is_wal(db_path)
     store: DataStore | None = None
-    try:
-        store = DataStore.open_readonly(db_path)
-    except DataStoreError:
-        store = None  # per-DB checks degrade to fail findings via _require
+    if not db_absent:
+        try:
+            store = DataStore.open_readonly(db_path)
+        except DataStoreError:
+            store = None  # per-DB checks degrade to fail findings via _require
 
     try:
         conn = store.conn if store is not None else None
@@ -579,18 +878,32 @@ def run_all(db_path: Path, settings: Settings) -> DoctorReport:
             ("catalog.local_file_missing", lambda: _check_local_file_missing(_require(conn))),
             ("catalog.sha256_null", lambda: _check_sha256_null(_require(conn))),
             ("db.migration_drift", lambda: _check_migration_drift(db_path)),
-            ("db.wal_state", lambda: _check_wal_state(conn, stale_sidecars, header_is_wal)),
+            (
+                "db.wal_state",
+                lambda: _check_wal_state(conn, stale_sidecars, header_is_wal, db_absent=db_absent),
+            ),
             ("operations.stuck_started", lambda: _check_stuck_started(_require(conn))),
             ("queue.stuck_processing", lambda: _check_stuck_processing(_require(conn))),
             ("env.deprecated_vars", lambda: _check_deprecated_vars(settings)),
-            ("env.browsers_missing", _check_browsers_missing),
+            ("env.browsers_missing", lambda: _check_browsers_missing(settings)),
+            (_BROWSER_BINARY, _check_browser_binary),
             ("env.browser_proxy", lambda: _check_browser_proxy(settings)),
-            ("auth.files_present", _check_auth_files_present),
+            ("env.gemini_api", lambda: _check_gemini_api(settings)),
+            (_UNKNOWN_KEYS, _check_unknown_keys),
+            ("auth.files_present", lambda: _check_auth_files_present(settings)),
             (_WIRE_READ, lambda: _check_wire_read(settings)),
+            (_MODEL_CATALOG, lambda: check_model_catalog(settings)),
         )
         findings: list[Finding] = []
         for check_id, fn in checks:
-            findings.extend(_guarded(check_id, fn))
+            if db_absent and check_id in _DB_REQUIRED_CHECKS:
+                findings.append(_finding(check_id, "info", _NO_CATALOG_DB_SUMMARY))
+            else:
+                findings.extend(_guarded(check_id, fn))
+        if composer_project is not None:
+            findings.extend(
+                _guarded(_COMPOSER, lambda: check_composer(settings, composer_project, profile))
+            )
     finally:
         if store is not None:
             store.close()

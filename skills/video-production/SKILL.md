@@ -17,7 +17,7 @@ optimization_notes: |
   - `--ref` passed with `--model veo-quality`: that model's reference cap is 0, not 3
     ADDRESSED in epoch 1 — the doc banned it in two places and named the substitute
     in none, so a rollout recited "reference cap is 0" and still picked that model.
-    Step 4 now routes to omni-flash. Controlled A/B, one model: 0.00 -> 0.90.
+    Step 4 now routes to omni-flash (omni-1.2 since #1375). Controlled A/B, one model: 0.00 -> 0.90.
   - Multi-angle sets generated as N independent `t2i` calls, then drift accepted as unavoidable
   - "There is no `gflow project create`" — agents mint a project by burning a placeholder generation
   - `nano-pro` used for bulk image work; it is daily-capped, `nano2` is the batch model
@@ -85,7 +85,7 @@ Load `https://labs.google/fx/tools/flow/project/<id>` in the profile's Chrome an
 | Lands on | Lane | What runs there |
 |---|---|---|
 | `labs.google/fx/…` | **A, full** | everything |
-| `flow.google.com/project/…` | **B, partial** | `video t2v --project`, `video i2v --initial-frame <local file> --project`, **`video r2v --ref <local file> --project`** (ported in v0.70.0, #683; a named character with `--reference-entity` + `--reference-entity-name` since v0.91.0, #723), and **`image t2i` / `image i2i` with local `--ref` files (#639)**, and **`video extend` for ONE segment** (#882; `-n` > 1, `--scene`/`--resume-from`, `--seed` and an `--aspect` other than the source's exit 36). `character create` worked there from v0.70.0 until its labs route was retired: since 2026-10-14 it exits 7 on a profile served flow.google.com. Everything else — `image batch`, multi-segment `extend`, `scene create`, `movie run`, r2v by `@Name` or `--reference-entity`, i2v by media UUID / `@Name`, and Imagen 4 — exits 36 **[CONSTRAINT]**. A **local** `--end-frame` IS ported (start+end interpolation, #639) |
+| `flow.google.com/project/…` | **B, partial** | `video t2v --project`, `video i2v` with local `--initial-frame` / `--end-frame` files (#639) or captioned image UUIDs catalogued in the same `--project` (#1542, zero upload), **`video r2v --ref <local file> --project`** (ported in v0.70.0, #683; a named character with `--reference-entity` + `--reference-entity-name` since v0.91.0, #723), **`image t2i` / `image i2i`** with local `--ref` files or same-`--project` captioned image UUIDs (#639, #995), and **`video extend` for ONE segment** (#882; `-n` > 1, `--scene`/`--resume-from`, `--seed` and an `--aspect` other than the source's exit 36). `character create` worked there from v0.70.0 until its labs route was retired: since 2026-10-14 it exits 7 on a profile served flow.google.com. Everything else — `image batch`, multi-segment `extend`, `scene create`, `movie run`, r2v by unpaired `--reference-entity`, cross-project or un-captioned i2v UUIDs, and Imagen 4 — exits 36 **[CONSTRAINT]** (`video r2v` by `@Name` exits 29 when the mention index fails) |
 
 Lane B grows as forms are ported, so **confirm the row rather than trusting it**: the
 maintained list is [CONFIGURATION § `GFLOW_CLI_FLOW_HOST`](../../docs/CONFIGURATION.md#gflow_cli_flow_host)
@@ -172,9 +172,9 @@ the voice.
 
 So if anyone speaks more than once, you need rung 1. Here is the whole path.
 
-**1 — pick the voice before you create anyone.** `gflow character voices` lists 29 presets.
+**1 — pick the voice before you create anyone.** `gflow character voices` lists 30 presets.
 Each has a public sample you can actually listen to, so audition rather than trust the
-descriptor — five of the 29 descriptors disagree with the measured pitch of their own sample:
+descriptor — five of the 29 descriptors measured so far disagree with the measured pitch of their own sample (Enceladus, in the catalog since 2026-10-16, has not been measured):
 
 ```bash
 gflow character voices --json
@@ -271,7 +271,7 @@ Full method in **[`consistency.md`](consistency.md)**. The rest of the short for
 - **Locations and props** have no entity type **[CONSTRAINT]** — they are images attached per shot with `--ref`. Look.
 - **One face-bearing reference per generation [CONSTRAINT].** A second entity, or an entity plus a portrait, returns HTTP 400 reported as a wire-format error. Carry other people as role nouns in prose.
 - **Multi-angle locations must be chained, not generated in parallel [CALIBRATED]** — anchor angle by `t2i`, every other angle by `i2i --ref <anchor>`. Independent calls from the same paragraph produce different rooms.
-- **The reference count picks the model, before quality does [CONSTRAINT].** Caps are per model and the entity counts against the same pool: `omni-flash` and `omni-1.2-flash` 7, `veo-lite` / `veo-fast` / `veo-lite-lp` 3, **`veo-quality` 0 — it accepts no references at all**. So a shot carrying any `--ref` or entity cannot use `veo-quality` however much you want its quality. For a **single** generation needing references and quality together, that makes `omni-flash` the pick; a `veo-lite` variant when 3 refs is enough. **`video chain` is the exception [CONSTRAINT]** — it refuses `omni-flash` outright (its i2v is wire-verified for single generations only) and exits with a model/mode incompatibility, so chained links take a Veo 3.1 model and its cap of 3. Full table, image models included: [`consistency.md`](consistency.md).
+- **The reference count picks the model, before quality does [CONSTRAINT].** Caps are per model and the entity counts against the same pool: `omni-flash` and `omni-1.2-flash` 7, `veo-lite` / `veo-fast` / `veo-lite-lp` 3, **`veo-quality` 0 — it accepts no references at all**. So a shot carrying any `--ref` or entity cannot use `veo-quality` however much you want its quality. For a **single** generation needing references and quality together, that makes `omni-1.2` (`omni-1.2-flash`) the pick (`omni-flash`, `veo-fast` and `veo-quality` leave Flow on 2026-12-07, #1375; `gflow models` shows the date); a `veo-lite` variant when 3 refs is enough. **`video chain` is the exception [CONSTRAINT]** — it refuses both Omni models outright (its i2v is wire-verified for single generations only) and exits with a model/mode incompatibility, so chained links take a Veo 3.1 model and its cap of 3. Full table, image models included: [`consistency.md`](consistency.md).
 - Attaching by media UUID buys asset identity, never scene coherence.
 
 ## Step 5 — beat sheet
@@ -331,11 +331,53 @@ nothing for it to lock onto, and it locks onto noise. This is the skill's own li
 | Lip-sync lag | −0.045 s to +0.125 s, when correlation ≥ 0.3 | ITU-R BT.1359 detectability |
 | Transcript word-hit | ≥ 70 % of scripted words | CALIBRATED |
 | Mean volume | > −40 dB | CALIBRATED |
-| Frames, by eye, 1 fps | identity, wardrobe, geometry, no text, no extra person, no border | judgment |
+| Frames, by eye, **every second, in order** | the per-frame list **and** the temporal list below | CONSTRAINT (the procedure), judgment (the verdict) |
 
 **The whole-frame motion median does not work for dialogue [CALIBRATED].** Calibrated on moving scenes it reads above 1.0, but a locked-off talking head sits at 0.3–0.9 while performing normally. Gating on it condemns good work.
 
 **No metric can tell good motion from bad.** A hallucinated object is motion, so it *raises* every score; the highest-scoring take of five was the broken one. The eye stays in the loop.
+
+### The temporal pass — every gate above is blind to it [CONSTRAINT]
+
+Every metric in that table, and every item on the per-frame list, judges **one frame at a
+time**. A clip whose frames are each individually perfect can still be wrong across TIME,
+and that class of defect **passes everything above while raising the motion score**.
+
+```bash
+python clip_qa.py --strip <clips_dir>     # 1 fps contact sheet, cell k = second k
+```
+
+A directory run writes the strips anyway, on purpose — this is the one gate whose input
+must not depend on anyone remembering to produce it. **Read the strip in order** and answer
+all seven; a defect is cited as a second, not as "looks off":
+
+| # | Temporal failure | What it looks like on the strip |
+|---|---|---|
+| 1 | **object scale drift** | something in frame grows or shrinks across cells while the camera is still |
+| 2 | **materialisation / dissolve** | an object or a fragment of one is absent in early cells and present later, or the reverse |
+| 3 | **identity swap** | a face that is one person early and another later |
+| 4 | **wardrobe change** | a garment, colour or prop that changes between cells |
+| 5 | **background morph** | terrain, horizon or architecture that rearranges behind held actors |
+| 6 | **extra limb or person** | a count that changes between cells |
+| 7 | **axis break** | a subject that crosses to the wrong side of frame mid-shot |
+
+**One frame is not the pass, and neither is a four-frame filmstrip [CALIBRATED, one clip].**
+On 2026-09-07 a beat's background monolith started as a distant stub, had a detached
+fragment appear at frame-top around 2.4 s, then grew to several times its size and loomed
+behind the actors. It passed the letterbox check, both stream-length checks, the audio
+check and every motion gate. It was accepted twice: once off a single frame at ~3.3 s, by
+which point the object was already large and stable; and again off a four-frame filmstrip
+on the review page, where the artifact is plainly visible and was read past. The account
+owner caught it by watching the clip.
+
+**The cause was the prompt, and it is a repeatable trap.** The beat asked for *"the first
+sunlight strikes the top of the monolith and travels slowly down its face"* together with
+*"very slow rise"* on the camera. A lighting instruction phrased as downward travel, plus a
+rising camera, reads as licence to build the object top-down and change its scale. Describe
+a light **state**, not a light **journey**, and state explicitly that the object holds its
+size and position — the re-shoot that fixed it says *"already fully visible from the first
+frame, holding exactly the same size, shape and position for the whole shot"* and *"the
+camera fixed and completely still"*.
 
 Failure → delete the clip, change **one** thing, re-check. A second identical failure means the diagnosis is wrong: restage or delete the beat rather than rewrite the prompt again.
 
@@ -352,7 +394,7 @@ Ship a review page beside the cut: the final video, and every clip with its prom
 - A sign, poster, door or garment described as carrying words.
 - A film format in the style block.
 - Two `--reference-entity` flags, or `characters = [A, B]` on one manifest scene.
-- `--duration` with no `--model`; `--ref` with `veo-quality` (it takes 0 — reach for `omni-flash`).
+- `--duration` with no `--model`; `--ref` with `veo-quality` (it takes 0 — reach for `omni-1.2`).
 - A beat over 2.5 words per second, or a line shortened "to fit".
 - Angles of one location generated as independent `t2i` calls.
 - "Launch the rest in the background and check later."
@@ -391,3 +433,4 @@ python scripts/dev/skillopt/harness.py --skill skills/video-production/SKILL.md 
 - **[`failure-modes.md`](failure-modes.md)** — symptom to cause to fix
 - **[`clip_qa.py`](clip_qa.py)** — the gates
 - **[`tasks.json`](tasks.json)** — the scored set
+- **[Avatar video recipe](https://github.com/ffroliva/gflow-cli/blob/main/docs/AVATAR_VIDEO_RECIPE.md)** — a worked example of these rules end to end: one character, three takes from three angles, the sync gate and the joined cut

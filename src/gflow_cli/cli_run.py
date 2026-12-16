@@ -30,7 +30,10 @@ from gflow_cli._cli_helpers import (
     _make_provider_dir,
     _resolve_profile,
     _validate_project_id,
+    browser_visibility_option,
     default_project,
+    print_result_warnings,
+    spends_credits,
 )
 from gflow_cli.api.client import FlowApiClient, validate_image_file
 from gflow_cli.api.dto import GeneratedImage
@@ -312,7 +315,6 @@ def _check_transport_gated(transport: str | None) -> None:
 async def _run_batch(
     *,
     profile_dir: Path,
-    headless: bool,
     transport: str | None,
     prompts: tuple[BatchPromptItem, ...],
     output_dir: Path,
@@ -321,6 +323,7 @@ async def _run_batch(
     recorder: OperationRecorder | None = None,
     project_id: str | None = None,
     resumed: dict[int, BatchOutcome] | None = None,
+    warning_sink: list[dict[str, str]] | None = None,
 ) -> list[BatchOutcome]:
     """Run ``prompts`` sequentially through ONE FlowApiClient session.
 
@@ -331,7 +334,6 @@ async def _run_batch(
     """
     outcomes = await run_image_batch(
         profile_dir=profile_dir,
-        headless=headless,
         transport=transport,
         prompts=prompts,
         output_dir=output_dir,
@@ -343,6 +345,7 @@ async def _run_batch(
         _command="run",
         project_id=project_id,
         resumed=resumed,
+        warning_sink=warning_sink,
     )
     return outcomes
 
@@ -352,7 +355,9 @@ async def _run_batch(
 # ---------------------------------------------------------------------------
 
 
+@spends_credits(True)
 @click.command("run")
+@browser_visibility_option()
 @click.option(
     "--config",
     "config_path",
@@ -449,11 +454,11 @@ def run(
         console.print(f"  resume: [dim]{len(resumed)} row(s) already made[/dim]")
 
     recorder = OperationRecorder.open(settings)
+    title_warnings: list[dict[str, str]] = []  # #1804
     try:
         outcomes = asyncio.run(
             _run_batch(
                 profile_dir=provider_dir,
-                headless=settings.headless,
                 transport=cfg.transport,
                 prompts=cfg.prompts,
                 output_dir=output_dir,
@@ -462,10 +467,15 @@ def run(
                 recorder=recorder,
                 project_id=project_id,
                 resumed=resumed,
+                warning_sink=title_warnings,
             ),
         )
+    except BaseException:
+        print_result_warnings(console, title_warnings)  # #1820: the batch raised; keep them
+        raise
     finally:
         recorder.close()
     exit_code = render_image_batch_summary(outcomes, title="gflow run")
+    print_result_warnings(console, title_warnings)
     if exit_code != 0:
         sys.exit(exit_code)

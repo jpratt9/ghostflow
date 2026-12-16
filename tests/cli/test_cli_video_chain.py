@@ -61,6 +61,16 @@ def _fake_link_result(index: int, tmp_path: Path) -> Any:
     )
 
 
+def _done_links(tmp_path: Path, n: int) -> list[Any]:
+    """Recorded links whose clips are on disk, so a resume can seed from the last (#1300)."""
+    links = []
+    for i in range(n):
+        clip = tmp_path / f"done{i}.mp4"
+        clip.touch()
+        links.append(MagicMock(link_index=i, local_path=str(clip)))
+    return links
+
+
 def _assert_no_numeric_credit_claim(output: str) -> None:
     numeric_credit_lines = [
         line
@@ -115,7 +125,7 @@ def test_chain_dry_run_reports_pending_operations_and_variable_cost(tmp_path: Pa
     ):
         result = runner.invoke(
             video,
-            ["chain", str(manifest), "--tool", "rewrite", "--dry-run"],
+            ["chain", str(manifest), "--tool", "creative-director", "--dry-run"],
         )
 
     assert result.exit_code == 0, result.output
@@ -138,7 +148,7 @@ def test_chain_resumed_dry_run_counts_only_remaining_operations(tmp_path: Path) 
     runner = CliRunner()
     manifest = _manifest(tmp_path, 3)
     fake_recorder = MagicMock()
-    fake_recorder.completed_links.return_value = [MagicMock(), MagicMock()]
+    fake_recorder.completed_links.return_value = _done_links(tmp_path, 2)
 
     with (
         patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
@@ -170,7 +180,7 @@ def test_chain_resume_with_all_links_completed_returns_before_external_work(
     runner = CliRunner()
     manifest = _manifest(tmp_path, 3)
     fake_recorder = MagicMock()
-    fake_recorder.completed_links.return_value = [MagicMock(), MagicMock(), MagicMock()]
+    fake_recorder.completed_links.return_value = _done_links(tmp_path, 3)
 
     with (
         patch("gflow_cli.cli_video._resolve_profile", return_value="default"),
@@ -186,7 +196,7 @@ def test_chain_resume_with_all_links_completed_returns_before_external_work(
     ):
         result = runner.invoke(
             video,
-            ["chain", str(manifest), "--resume-from", "chain-abc", "--tool", "rewrite"],
+            ["chain", str(manifest), "--resume-from", "chain-abc", "--tool", "creative-director"],
         )
 
     assert result.exit_code == 0, result.output
@@ -212,7 +222,7 @@ def test_chain_declined_confirmation_performs_no_external_work(tmp_path: Path) -
     ):
         result = runner.invoke(
             video,
-            ["chain", str(manifest), "--tool", "rewrite"],
+            ["chain", str(manifest), "--tool", "creative-director"],
             input="n\n",
         )
 
@@ -462,7 +472,7 @@ def test_chain_resume_skips_completed_links(tmp_path: Path) -> None:
 
     # Recorder reports the first link already paid for.
     fake_recorder = MagicMock()
-    fake_recorder.completed_links.return_value = [MagicMock()]  # 1 completed
+    fake_recorder.completed_links.return_value = _done_links(tmp_path, 1)
 
     fake_client = MagicMock()
     fake_client.__aenter__ = AsyncMock(return_value=fake_client)
@@ -616,7 +626,7 @@ def test_chain_dry_run_rejects_a_per_link_omni_flash_override(tmp_path: Path) ->
 # The contract pinned below: `pillow` joins `av` in the `chain` extra, `av` moves
 # to module level in media.py so both dependencies fail at the SAME point, and
 # that point is wrapped in try/except ImportError -> FrameExtractionError (exit
-# 20) whose remediation names the extra and both packages. The guard sits ahead
+# 20) whose remediation names the extra and its packages. The guard sits ahead
 # of the manifest read, the --dry-run short-circuit and the confirm prompt, so a
 # caller gets a typed, stable failure before anything is read, prompted, or
 # launched. There is no one-link exemption: `video chain` requires `[chain]`.
@@ -668,7 +678,7 @@ def _break_chain_dependency(monkeypatch: pytest.MonkeyPatch, dep: str) -> None:
 
 
 def _assert_names_the_chain_extra(text: str) -> None:
-    """The remediation must name the extra AND both packages it has to install."""
+    """The remediation must name the extra and its required packages."""
     flat = _plain(text)
     assert "gflow-cli[chain]" in flat, f"remediation must name the extra: {flat!r}"
     assert re.search(r"\bav\b", flat, re.IGNORECASE), f"remediation must name av: {flat!r}"
@@ -681,7 +691,7 @@ def test_chain_dry_run_without_chain_extra_exits_20_and_launches_nothing(
 ) -> None:
     """A missing ``[chain]`` dependency is a typed exit 20, not a generic exit 1.
 
-    Parametrized over both packages because the whole point of moving ``import
+    Parametrized over both chain imports because the whole point of moving ``import
     av`` to module level is that ``av`` and ``PIL`` fail at the SAME place; a fix
     that guards only one of them leaves the other on the "file a bug" path.
     """
@@ -827,6 +837,7 @@ def test_chain_extra_declares_pillow_alongside_av() -> None:
     requirements = {Requirement(raw).name.lower(): Requirement(raw) for raw in extra}
 
     assert "av" in requirements, f"the chain extra must keep av: {extra}"
+    assert "numpy" not in requirements
     assert "pillow" in requirements, (
         "media.py imports PIL at module level, so `gflow-cli[chain]` must install "
         f"pillow; the extra declares only {sorted(requirements)} (#813)"

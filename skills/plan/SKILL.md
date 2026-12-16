@@ -5,14 +5,15 @@ description: >
   Creates a structured task-by-task implementation plan for a gflow-cli feature.
   Gathers predict/scenario context, asks ≤3 clarifying questions, decomposes the
   feature into atomic committable tasks with step and test checklists, and writes
-  docs/superpowers/plans/<YYYY-MM-DD>-<slug>/PLAN.md. Invoke after
+  .local/plans/<YYYY-MM-DD>-<slug>/PLAN.md (untracked). Invoke after
   /gflow:predict returns GO or CAUTION and /gflow:scenario output is available.
 ---
 
 # `plan` — Feature Plan Creator
 
 Turns a feature description into a task-by-task implementation plan and writes it
-to `docs/superpowers/plans/<YYYY-MM-DD>-<feature-slug>/PLAN.md`.
+to `.local/plans/<YYYY-MM-DD>-<feature-slug>/PLAN.md` in the main checkout. The plan stays out
+of the repository: see the rule paragraph in AGENTS.md § Standard Workflow Sequence.
 
 **Position in the gflow-cli workflow:**
 ```
@@ -101,6 +102,33 @@ capability twice and the automated gates cannot see the two drifting apart. A pl
 touches the CLI and has no MCP task is incomplete, not lean. The mirror axes are enumerated
 once, in `skills/check/SKILL.md` step 1b; cite them, do not copy them.
 
+**Engineering discipline — every plan carries it** (these are the project's working rules,
+written here so every agent sees them; Uncle Bob's `ub-mode` skill, where installed, states
+the same rules and is optional):
+
+- **Make it work first: pin behaviour before changing it.** Task 1 is always the red test. For
+  a refactor it is a **golden master** recorded on develop (signatures, source hashes of what
+  moves, the observable outcomes a caller sees). It passes on develop by design, so prove it can
+  fail: apply a deliberate mutation (edit one body line, drop one import), watch it go red, then
+  revert. A fix's red test must fail on the unfixed code for the expected reason.
+- **Get the data shape right before the logic.** Domain types that make illegal states
+  unrepresentable come before the code that uses them.
+- **Build the lever.** When the work is repetitive (moving dozens of methods, editing many call
+  sites), plan a task that builds the tool: do one unit by hand, then make the tool match it.
+- **Verifiable units.** One task, one commit, tests green between commits, with one exception:
+  a task-1 red-test commit may stay red, says so in its message (with the failure line), and is
+  followed directly by the commit that makes it green. A refactor moves code;
+  it does not rewrite bodies, error handling or log events in the same commit.
+- **Measure what you claim to improve.** A refactor or speed plan has a task that records
+  metrics **before** and **after**: CRAP per function (complexity x coverage, no function
+  worse, new ones under 10), duplicate blocks (no new ones), and mutation testing on new
+  wiring (surviving mutants are killed by a behaviour test or the dead code is deleted).
+  Speed work follows [`optimize`](../optimize/SKILL.md).
+- **Attack the premise.** When two fixes resting on the same assumption fail the same gate,
+  stop and write that assumption down before a third attempt.
+- **Keep a log.** Every plan ends with a **Decision log** (date, decision, why, what was
+  rejected), updated as the work runs, including dead ends.
+
 ### Phase 4 — Draft the plan and show it to the user
 
 Produce the full `PLAN.md` content using this schema:
@@ -166,11 +194,21 @@ src/gflow_cli/<existing>.py
 ## Definition of done
 
 - [ ] All task steps checked off
-- [ ] `/gflow:check` green (ruff / format / pyright / pytest ≥ 80% coverage)
+- [ ] `/gflow:check` green (ruff / format / pyright / pytest ≥ 90% coverage, 95% target)
 - [ ] `CHANGELOG.md` `[Unreleased]` section updated
 - [ ] Docs updated (`USAGE.md` / `CONFIGURATION.md` as applicable)
 - [ ] BDD feature file covers all Critical + High scenarios from `/gflow:scenario`
 - [ ] No `# TODO` in diff without a tracked issue link
+- [ ] Task 1's red test failed on the unfixed code, or (refactor) its golden master was seen
+  failing on a deliberate mutation and passing on develop
+- [ ] Before/after metrics recorded in the PR (refactor and speed plans)
+- [ ] Worktree clean: no untracked scratch files, no leftover clones or temp dirs
+
+## Decision log
+
+| Date | Decision | Why | Rejected |
+|---|---|---|---|
+| <YYYY-MM-DD> | <what was decided> | <evidence> | <alternative and why not> |
 ```
 
 Show the drafted plan to the user. If they approve (or say "write it"), proceed to Phase 5.
@@ -178,13 +216,14 @@ Show the drafted plan to the user. If they approve (or say "write it"), proceed 
 ### Phase 5 — Write the file
 
 ```bash
-mkdir -p docs/superpowers/plans/<YYYY-MM-DD>-<slug>
+# the main checkout's .local/, shared by every worktree of the clone
+mkdir -p "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.local/plans/<YYYY-MM-DD>-<slug>"
 ```
 
-Write the plan to `docs/superpowers/plans/<YYYY-MM-DD>-<slug>/PLAN.md`.
+Write the plan to `.local/plans/<YYYY-MM-DD>-<slug>/PLAN.md` there. Never `git add` it.
 
 Confirm with:
-> Plan written to `docs/superpowers/plans/<YYYY-MM-DD>-<slug>/PLAN.md`.
+> Plan written to `.local/plans/<YYYY-MM-DD>-<slug>/PLAN.md`.
 > Run `/gflow:status --feature <slug>` to start working on it.
 
 ---
