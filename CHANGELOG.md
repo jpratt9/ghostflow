@@ -7,6 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Main-composer `gflow video edit` and `--count 1-4` multi-clip edits work on Flow's agent-centric composer** ([#2109](https://github.com/ffroliva/gflow-cli/issues/2109), building on [#2123](https://github.com/ffroliva/gflow-cli/pull/2123)). When opted in via `GFLOW_CLI_AGENT_CENTRIC_COMPOSER=1`, video edits activate `/video` to reveal settings without retired top-level mode/submode clicks and observe per-variant `bOKtO` fetches, retries, and `iFxMud`/`Zzl0ze` recovery across single- and multi-clip runs while keeping Clip Editor (`--media-id`) and classic runs unchanged.
+  On this layout the main composer's submit is the agent chat send, so the pre-submit request
+  check (source clip, model, reference and count) cannot see it; gflow checks the chips on the
+  page only. The Clip Editor (`--media-id`) has its own prompt box; whether that layout changes
+  its send is not measured, and the opt-in does not apply to it.
+  Not reproduced here, since no account available to the maintainer is served this layout.
+
+- **The browser transport clears Flow's first-run notice before its New project sweep
+  ([#2110](https://github.com/ffroliva/gflow-cli/issues/2110)).** The browser transport's
+  gallery path now uses the same structural, bounded dismissal as migrated project creation
+  before clicking New project. The absent-dialog path keeps its single-count probe, and the
+  Sign out control and optional opt-ins remain untouched.
+
+- **Direct image and video generation work on Flow's agent-centric project composer
+  ([#2109](https://github.com/ffroliva/gflow-cli/issues/2109)).** On accounts served Flow's
+  `flow-prompt-box.is-agent-centric` layout, `.settings-trigger-button` mounts hidden with no
+  Agent switch to turn off, so `ensure_editor` failed with `UiSelectorDriftError` (exit 23) and
+  `gflow doctor --composer` reported `composer=unknown`. gflow now detects the agent-centric
+  composer (`composer=direct_command` in `gflow doctor --composer`), activates direct generation
+  through Flow's `/` command menu (`flow-direct-command-menu`: `image`, `videocam`, or
+  `motion_blur` for image-to-video frames) to un-hide `.settings-trigger-button`, omits the
+  retired top-level mode/submode radio clicks while `flow-direct-command-chip` is mounted, and
+  excludes `flow-agent-centric-nav-rail` from `TOOLBAR_ADD` so local uploads open the file
+  chooser from `flow-add-menu-popover-content`'s upload control without clicking the nav rail.
+  Direct-command submissions are observed across the streaming WebChannel endpoint, `bOKtO`
+  record fetch, and `iFxMud` status polls for both image and video runs.
+  The composer's submit is Flow's agent chat send, which runs the generation server-side with no
+  model, count or credit field and an unmeasured cost, so gflow cannot read or cap a quote
+  before it: a run that meets this layout stops with exit 11 (`charged: no`) before any click
+  unless `GFLOW_CLI_AGENT_CENTRIC_COMPOSER=1` accepts that cost. A local reference upload on
+  this layout always goes through the composer's add menu, never the add button of a historical
+  image card. Measured by two reporters on accounts served this layout; no account available
+  to the maintainer is served it, so the end-to-end run is not reproduced here.
+
+- **The settings-trigger timeout on flow.google.com names the composer it found** ([#2124](https://github.com/ffroliva/gflow-cli/issues/2124)). Flow serves more than one agent-centric composer layout, and the exit 23 "settings trigger did not become visible" error could not say which one a report came from. The error now carries, ahead of Playwright's own message, the signals the page showed (trigger attached and visible, Agent switch present and pressed, agent panel visible) and the verdict `gflow doctor --composer` would give, and points to that command. No selector, route or exit code changes; the underlying layout support is tracked in #2109.
+- **Creating a project no longer fails on flow.google.com's home walkthrough.** Since 2026-12-16 Flow's home opens a three-step tour a few seconds after load until the tour is ended. Opening it switches the home to the quick-flows tab, even from the projects tab, and its full-viewport click shield takes the Projects tab click. Every command that creates a project (`project create`, and `image`/`video` runs without `--project`) could end in exit 23 (`UiSelectorDriftError`) without sending a create. gflow now records the tour as ended, the value Flow's own Skip button stores (`flow-home-walkthrough-seen` in the page's local storage), before it opens the home to create a project, so the tour does not open. If it opens anyway, the overlay guard that closes the bonus-credit promo and the changelog presses the tour's Skip button, matched by its button style and never by its label; Next is never clicked.
+- **A retried `gflow character create` keeps the local-file rows of the slots it resumes** ([#2111](https://github.com/ffroliva/gflow-cli/issues/2111)). A retry that skipped a slot the earlier attempt had already downloaded passed no path for it, so completion registered no local-file row and marked the operation succeeded. A resumed run now restores the path each recorded slot saved.
+
+### Added
+- **Google Flow Music (`source = "flow-music"`) in `gflow audio generate` / `gflow_generate_audio` and `gflow auth login --music`** ([#1539](https://github.com/ffroliva/gflow-cli/issues/1539)).
+  `gflow auth login --music` signs an existing gflow profile in to `www.flowmusic.app` once
+  through the profile's browser and stores the Supabase bearer/refresh session in an owner-only
+  file inside the profile directory (omitting Google OAuth provider tokens). Subsequent runs renew
+  the session without a browser and atomically persist the rotated refresh token.
+  `gflow audio generate` and `gflow_generate_audio` now accept `source = "flow-music"` (plus
+  `--profile` / `profile` and `--allow-public-clips` / `allow_public_clips`), sending direct
+  `audio__create_song` tool calls to `www.flowmusic.app`, billing Flow Music credits (estimated at
+  5 credits / 60 tokens per song and measured via before/after credit reads), trimming or looping
+  delivered clips to the requested length as MP3 (`requested_seconds` and `delivered_seconds`
+  both recorded alongside `public_url`), and refusing Flow Music runs pre-submit when
+  `--allow-public-clips` is omitted or when a mixed-provider plan sets `--max-credits`.
+
+- **`--resolution 1k|2k` on `image t2i` / `image i2i` and MCP `resolution` on `gflow_generate_image`
+  choose Nano Banana 3's native image resolution
+  ([#1985](https://github.com/ffroliva/gflow-cli/issues/1985)).** gflow supports the option on Nano
+  Banana 3, where the spike observed Flow's settings pane `1k`/`2k` radio (the Nano Banana 2 and
+  2 Lite panes showed none; Nano Banana Pro was not inspected); gflow selects it by its token (a locale-invariant
+  anchor, provisional until a second locale is measured), reads `aria-checked` back and carries it
+  through the queued payload and worker. Omitted, the pane is left as it is, which was 2K on the
+  measured account (2K and 1K draw different daily quotas). Another model is refused before a
+  browser opens; a pane without the row, or an experimental transport (`evaluate_fetch`, `bearer`,
+  `sapisidhash`, whose request carries no resolution), fails before submit (exit 11,
+  `charged: no`); an explicit value always takes Flow's UI because a direct request carrying it is
+  not measured. A 2K result's
+  size is not measured either: Flow refused the spike's submits at both resolutions with the error
+  string `PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED_UPGRADEABLE`, and the spike could not tell
+  which limit or entitlement produced it.
+
+- **`gflow image upscale --scale 8k` / `gflow_upscale_image` scale `8k`: 8K image upscale.**
+  Flow's download menu offers 8K for Nano Banana 3 images; its bundle maps the upscale
+  resolution enum 3 (`UPSAMPLE_IMAGE_RESOLUTION_E`) to 8K. The direct `SPrCad` request sends that
+  enum, the direct route requires an 8K result to have a long edge of at least 6000 px, and 8K is treated like 4K for
+  refusals and billing (`charged: maybe`, never re-run automatically). Measured 2026-12-09 on an
+  Ultra account: a 2048x2048 Nano Banana 3 image gave 4096x4096 at 4K and 8192x8192 at 8K, both at
+  0 credits. That is one account and one image: the 6000 px floor is extrapolated from it, and 8K
+  was not measured on images from other models.
+- **`gflow image pptx` / `gflow_svg_to_pptx`: layered SVG to an editable PowerPoint deck,
+  locally and credit-free.** Converts one or more SVG files (such as `gflow image svg` output)
+  into a `.pptx`, one slide per SVG: `<text>` becomes text boxes with the East Asian typeface
+  set, shapes and paths become native and custom geometry with gradients, strokes and drop
+  shadows, raster layers become cropped pictures, and named `<g>` become groups. Known effects a
+  deck cannot express are counted under `degraded` (text on a `textPath` among them: its words are
+  not carried); dash patterns and marker shapes are approximated. Inputs are untrusted: only
+  UTF-8 is read, DTDs and entities are refused, nesting is capped at 100 levels and `<use>` at
+  1,000 drawn elements per slide, and images load only from the SVG's folder or `data:` URIs
+  (rooted and UNC paths are refused before any file is touched). Each SVG file may be at most
+  32 MiB, a deck takes at most 100 SVG files, a slide holds at most 5,000 drawn objects (shapes,
+  pictures, text boxes, text runs and groups) with at most 500,000 path segments and 32 MiB of fill and line markup between them,
+  and a picture file over 32 MiB, or one past a deck-wide 128 MiB of picture data, is skipped.
+  Needs
+  the new `[pptx]` extra (`python-pptx`); errors are `SvgConversionError` (exit 1,
+  `charged: no`).
+
+### Fixed
+- **Sign-in reports an actionable error when Chromium cannot start its sandbox** ([#2114](https://github.com/ffroliva/gflow-cli/issues/2114)). The exit-11 error identifies the AppArmor restriction and lists browser, profile, or administrator remediation.
+
 ## [0.119.0] — 2026-12-15
 
 ### Added

@@ -563,6 +563,7 @@ async def _verify_migrated_host_fallback(
         ensure_profile_engine_compatible,
         launch_browser_identity,
         profile_in_use_error,
+        raise_if_sandbox_unavailable,
     )
 
     from .strategies import async_playwright
@@ -584,6 +585,7 @@ async def _verify_migrated_host_fallback(
                     ctx = await stealth.open(pw, profile_dir, proxy=get_settings().browser_proxy)
                 except Exception as exc:
                     await stealth.close()
+                    raise_if_sandbox_unavailable(exc)
                     if (in_use := profile_in_use_error(exc, profile_dir)) is not None:
                         raise in_use from exc
                     raise

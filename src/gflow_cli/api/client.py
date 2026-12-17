@@ -94,6 +94,7 @@ from gflow_cli.browser_manager import (
     hide_offscreen_window_on_macos,
     launch_browser_identity,
     profile_in_use_error,
+    raise_if_sandbox_unavailable,
     window_position_args,
 )
 from gflow_cli.config import BrowserEngine
@@ -557,6 +558,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
                 self._pw, self.profile_dir, proxy=self.settings.browser_proxy
             )
         except Exception as exc:
+            raise_if_sandbox_unavailable(exc)
             # Before _is_target_closed: an access denial can arrive as a
             # TargetClosedError too, and must not be reported as contention.
             if _is_profile_access_denied(exc):
