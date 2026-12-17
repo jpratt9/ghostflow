@@ -271,3 +271,174 @@ def test_close_lets_the_link_drop_as_chrome_goes(monkeypatch: pytest.MonkeyPatch
     driver = MagicMock()
     driver.execute_cdp_cmd.side_effect = RuntimeError("disconnected")
     stealth_launcher._close(driver, 4321)  # quit() kills it if it didn't close
+
+
+# --- profile cache pruning --------------------------------------------------------
+
+
+def _write(path: Path, payload: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    return path
+
+
+def test_prune_profile_caches_reclaims_flow_indexeddb_and_caches_while_preserving_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stealth_launcher.sys, "platform", "linux")
+    profile = tmp_path / "profile_billpratt99"
+
+    # Bloat directories that must be pruned
+    idb = profile / "Default/IndexedDB"
+    pruned_files = [
+        _write(idb / "https_flow.google.com_0.indexeddb.blob/2/61/abc", b"x" * 1000),
+        _write(idb / "https_flow.google.com_0.indexeddb.leveldb/001.ldb", b"x" * 500),
+        _write(idb / "https_labs.google_0.indexeddb.blob/1/def", b"x" * 400),
+        _write(profile / "Default/Cache/Cache_Data/f_000001", b"x" * 300),
+        _write(profile / "Default/Code Cache/js/abc", b"x" * 200),
+        _write(profile / "Default/GPUCache/data_0", b"x" * 100),
+        _write(profile / "Default/Service Worker/CacheStorage/a", b"x" * 100),
+        _write(profile / "Default/Service Worker/ScriptCache/b", b"x" * 100),
+        _write(profile / "Default/File System/000/p/00/00000000", b"x" * 100),
+        _write(profile / "Default/blob_storage/abc/1", b"x" * 100),
+        _write(profile / "GraphiteDawnCache/data_0", b"x" * 100),
+        _write(profile / "GrShaderCache/data_0", b"x" * 100),
+        _write(profile / "BrowserMetrics/metrics.pma", b"x" * 100),
+    ]
+
+    # Auth, login, preferences, and non-Flow state that must NEVER be touched
+    preserved_files = [
+        _write(profile / "Local State", b'{"os_crypt":{}}'),
+        _write(profile / ".gflow_account", b"user@example.com\n"),
+        _write(profile / "Default/Cookies", b"sqlite-cookies"),
+        _write(profile / "Default/Network/Cookies", b"win-sqlite-cookies"),
+        _write(profile / "Default/Login Data", b"login-data"),
+        _write(profile / "Default/Preferences", b"{}"),
+        _write(profile / "Default/Secure Preferences", b"{}"),
+        _write(profile / "Default/Web Data", b"web-data"),
+        _write(profile / "Default/Local Storage/leveldb/000001.ldb", b"local-storage"),
+        _write(profile / "Default/Service Worker/Database/000001.ldb", b"sw-db"),
+        _write(
+            profile / "Default/IndexedDB/https_accounts.google.com_0.indexeddb.leveldb/001.ldb",
+            b"accounts-idb",
+        ),
+    ]
+
+    reclaimed = stealth_launcher.prune_profile_caches(profile)
+
+    assert reclaimed == 3200
+    for f in pruned_files:
+        assert not f.exists()
+    for f in preserved_files:
+        assert f.exists()
+
+
+def test_prune_profile_caches_prunes_macos_external_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stealth_launcher.sys, "platform", "darwin")
+    fake_home = tmp_path / "home"
+    profile = fake_home / "Library/Application Support/gflow-cli/profile_billpratt99"
+    profile.mkdir(parents=True)
+    ext_cache = _write(
+        fake_home / "Library/Caches/gflow-cli/profile_billpratt99/Default/Cache/data_0",
+        b"c" * 600,
+    )
+    ext_code = _write(
+        fake_home / "Library/Caches/gflow-cli/profile_billpratt99/Default/Code Cache/js/x",
+        b"c" * 400,
+    )
+    other_profile_cache = _write(
+        fake_home / "Library/Caches/gflow-cli/profile_other/Default/Cache/data_0",
+        b"keep",
+    )
+
+    reclaimed = stealth_launcher.prune_profile_caches(profile, home=fake_home)
+
+    assert reclaimed == 1000
+    assert not ext_cache.exists()
+    assert not ext_code.exists()
+    assert other_profile_cache.exists()
+
+
+def test_prune_profile_caches_skips_when_singleton_lock_has_live_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stealth_launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(stealth_launcher, "_alive", lambda pid: pid == 12345)
+    profile = tmp_path / "profile_live"
+    bloat = _write(
+        profile / "Default/IndexedDB/https_flow.google.com_0.indexeddb.blob/1/a", b"x" * 500
+    )
+    (profile / "SingletonLock").symlink_to("macbook.local-12345")
+
+    assert stealth_launcher.prune_profile_caches(profile) == 0
+    assert bloat.exists()
+
+    # Stale lock (dead PID) does not block pruning
+    (profile / "SingletonLock").unlink()
+    (profile / "SingletonLock").symlink_to("macbook.local-99999")
+    assert stealth_launcher.prune_profile_caches(profile) == 500
+    assert not bloat.exists()
+
+
+def test_main_prunes_before_launch_and_after_clean_close(
+    clip_fixer: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    profile = tmp_path / "profile_live"
+    before_bloat = _write(
+        profile / "Default/IndexedDB/https_flow.google.com_0.indexeddb.blob/1/before", b"b" * 250
+    )
+    after_bloat = profile / "Default/IndexedDB/https_flow.google.com_0.indexeddb.blob/1/after"
+    cookies = _write(profile / "Default/Cookies", b"keep-me")
+    state = tmp_path / "stealth_profile_live.json"
+
+    orig_wait = stealth_launcher.wait_while_used
+
+    def wait_and_write_bloat(*args: Any, **kwargs: Any) -> str:
+        # Before launch should already have pruned before_bloat
+        assert not before_bloat.exists()
+        _write(after_bloat, b"a" * 300)
+        return orig_wait(*args, **kwargs)
+
+    monkeypatch.setattr(stealth_launcher, "wait_while_used", wait_and_write_bloat)
+    monkeypatch.setattr(stealth_launcher, "_alive", lambda _pid: False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["stealth_launcher.py", str(profile), "--state", str(state)]
+    )
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+
+    stealth_launcher.main()
+
+    assert not before_bloat.exists()
+    assert not after_bloat.exists()
+    assert cookies.read_bytes() == b"keep-me"
+
+
+def test_main_skips_post_close_prune_when_browser_is_still_alive(
+    clip_fixer: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    profile = tmp_path / "profile_stuck"
+    after_bloat = profile / "Default/IndexedDB/https_flow.google.com_0.indexeddb.blob/1/after"
+    state = tmp_path / "stealth_profile_stuck.json"
+    orig_wait = stealth_launcher.wait_while_used
+
+    def wait_and_write_bloat(*args: Any, **kwargs: Any) -> str:
+        _write(after_bloat, b"a" * 300)
+        return orig_wait(*args, **kwargs)
+
+    monkeypatch.setattr(stealth_launcher, "wait_while_used", wait_and_write_bloat)
+    monkeypatch.setattr(stealth_launcher, "_close", lambda *_args: None)
+    monkeypatch.setattr(stealth_launcher, "_alive", lambda _pid: True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["stealth_launcher.py", str(profile), "--state", str(state)]
+    )
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+
+    stealth_launcher.main()
+
+    assert after_bloat.exists()

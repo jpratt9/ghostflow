@@ -38,6 +38,40 @@ OFF_SCREEN = -30000
 OFF_SCREEN_X = -10000
 CHECK_EVERY_S = 5.0
 
+# Regenerable Chromium caches that grow without bound across Flow runs (notably Flow's
+# SceneEditorStorage video-frame blobs in IndexedDB, observed at 22+ GB). Never list
+# Cookies, Network/Cookies, Login Data, Preferences, Local State, Web Data, or Local Storage.
+_PROFILE_ROOT_CACHE_DIRS: tuple[str, ...] = (
+    "BrowserMetrics",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "GraphiteDawnCache",
+    "GrShaderCache",
+    "ShaderCache",
+)
+_DEFAULT_CACHE_DIRS: tuple[str, ...] = (
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "Media Cache",
+    "File System",
+    "blob_storage",
+    "Service Worker/CacheStorage",
+    "Service Worker/ScriptCache",
+)
+_FLOW_INDEXEDDB_PREFIXES: tuple[str, ...] = (
+    "https_flow.google.com_",
+    "https_labs.google_",
+)
+_MACOS_EXTERNAL_CACHE_DIRS: tuple[str, ...] = (
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "Media Cache",
+)
+
 
 class _CdpRecorder:
     """Takes the driver's place to capture the commands clip_fixer's stealth setup sends to a
@@ -144,6 +178,110 @@ def _forget_state(state: Path) -> None:
         pass
 
 
+def _profile_in_use(profile_dir: Path) -> bool:
+    """Best-effort check that no live Chrome process currently holds `profile_dir`."""
+    if sys.platform == "win32":
+        lock = profile_dir / "lockfile"
+        if not lock.exists():
+            return False
+        try:
+            with lock.open("r+b"):
+                return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    lock = profile_dir / "SingletonLock"
+    if not lock.is_symlink():
+        return False
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return False
+    _, sep, raw_pid = target.rpartition("-")
+    return bool(sep and raw_pid.isdigit() and _alive(int(raw_pid)))
+
+
+def _macos_cache_dir(profile_dir: Path, *, home: Path | None = None) -> Path | None:
+    """Chromium's sibling ~/Library/Caches/<rel> dir for a macOS Application Support profile."""
+    if sys.platform != "darwin":
+        return None
+    base_home = home or Path.home()
+    app_support = (base_home / "Library" / "Application Support").resolve()
+    try:
+        rel = profile_dir.resolve().relative_to(app_support)
+    except (OSError, ValueError):
+        return None
+    return base_home / "Library" / "Caches" / rel
+
+
+def _remove_tree(path: Path) -> int:
+    """Delete `path` in a single pass, returning bytes unlinked and skipping locked entries."""
+    if not path.exists() and not path.is_symlink():
+        return 0
+    if path.is_symlink() or path.is_file():
+        try:
+            size = path.lstat().st_size
+            path.unlink()
+            return size
+        except OSError:
+            return 0
+    reclaimed = 0
+    for root, dirs, files in os.walk(path, topdown=False):
+        root_path = Path(root)
+        for name in files:
+            file_path = root_path / name
+            try:
+                size = file_path.lstat().st_size
+                file_path.unlink()
+                reclaimed += size
+            except OSError:
+                pass
+        for name in dirs:
+            dir_path = root_path / name
+            try:
+                if dir_path.is_symlink():
+                    dir_path.unlink()
+                else:
+                    dir_path.rmdir()
+            except OSError:
+                pass
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+    return reclaimed
+
+
+def prune_profile_caches(profile_dir: Path, *, home: Path | None = None) -> int:
+    """Prune regenerable Chromium media/disk caches from `profile_dir` when Chrome is not using it.
+
+    Preserves all authentication state (Cookies, Network/Cookies, Login Data, Preferences,
+    Secure Preferences, Local State, Web Data, Local Storage, and non-Flow IndexedDB origins).
+    Returns the number of bytes reclaimed.
+    """
+    if not profile_dir.is_dir() or _profile_in_use(profile_dir):
+        return 0
+    targets: list[Path] = [profile_dir / name for name in _PROFILE_ROOT_CACHE_DIRS]
+    default_dir = profile_dir / "Default"
+    if default_dir.is_dir():
+        targets.extend(default_dir / rel for rel in _DEFAULT_CACHE_DIRS)
+        idb_dir = default_dir / "IndexedDB"
+        if idb_dir.is_dir():
+            try:
+                for entry in idb_dir.iterdir():
+                    if entry.name.startswith(_FLOW_INDEXEDDB_PREFIXES):
+                        targets.append(entry)
+            except OSError:
+                pass
+    cache_root = _macos_cache_dir(profile_dir, home=home)
+    if cache_root is not None:
+        cache_default = cache_root / "Default"
+        if cache_default.is_dir():
+            targets.extend(cache_default / name for name in _MACOS_EXTERNAL_CACHE_DIRS)
+    return sum(_remove_tree(target) for target in targets)
+
+
 def main() -> None:
     profile_dir, options = sys.argv[1], sys.argv[2:]
 
@@ -188,13 +326,19 @@ def main() -> None:
             extra_args.append(f"--proxy-server={proxy}")
         config.get_chrome_args = lambda: [*chrome_args(), *extra_args]
 
+        profile_path = Path(profile_dir)
+        pruned_before = prune_profile_caches(profile_path)
+        if pruned_before:
+            print(  # noqa: T201 - stdout is its log
+                f"Pruned {pruned_before / 1_000_000:.1f} MB of Chromium caches before launch"
+            )
         driver = browser_setup.setup_driver()
+        browser_pid: int | None = getattr(driver, "browser_pid", None)
         try:
             if not visible:
                 driver.set_window_rect(x=OFF_SCREEN_X, y=0)
             recorder = _CdpRecorder()
             browser_setup._apply_additional_stealth_cdp(recorder)
-            browser_pid = getattr(driver, "browser_pid", None)
             info = {
                 "launcher_pid": os.getpid(),
                 # Windows: a venv's python.exe is a stub that runs the real one as its child, so
@@ -214,6 +358,12 @@ def main() -> None:
             _forget_state(state)
             _close(driver, browser_pid)
             driver.quit()
+            if not (browser_pid and _alive(browser_pid)):
+                pruned_after = prune_profile_caches(profile_path)
+                if pruned_after:
+                    print(  # noqa: T201 - stdout is its log
+                        f"Pruned {pruned_after / 1_000_000:.1f} MB of Chromium caches after close"
+                    )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
