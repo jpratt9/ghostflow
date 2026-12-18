@@ -277,4 +277,9 @@ class RecorderCore:
         refs = getattr(request, "refs", ())
         if refs:
             metadata["reference_media_ids"] = [ref.name for ref in refs]
+        resolution = getattr(request, "resolution", None)
+        if resolution is not None:
+            metadata["resolution"] = (
+                resolution.value if hasattr(resolution, "value") else str(resolution)
+            )
         return metadata

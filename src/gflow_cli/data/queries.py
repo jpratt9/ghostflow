@@ -11,12 +11,14 @@ list_profiles) will be added in Tasks 2.3–2.5.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from gflow_cli.data.credit_usage import VideoCreditEvent
 from gflow_cli.data.image_usage import ImageEvent
 from gflow_cli.data.store import DataStore
 from gflow_cli.errors import DataStoreError
@@ -792,6 +794,71 @@ def image_events(*, db_path: Path, profile: str | None) -> list[ImageEvent]:
             model=str(row["model"]),
             at=_as_utc(datetime.fromisoformat(str(row["at"]))),
             images=int(row["images"]),
+        )
+        for row in rows
+    ]
+
+
+_VIDEO_CREDIT_EVENTS_SQL = """
+    SELECT o.profile_name AS profile,
+           COALESCE(a.model, o.model) AS model,
+           COALESCE(o.completed_at, o.started_at) AS at,
+           a.duration_seconds AS duration_seconds,
+           o.metadata_json AS op_metadata_json
+      FROM operations o
+      LEFT JOIN operation_assets oa ON oa.operation_id = o.id AND oa.role = 'output'
+      LEFT JOIN assets a ON a.id = oa.asset_id
+     WHERE o.status = 'succeeded'
+       AND (
+           o.mode IN ('t2v', 'i2v', 'r2v', 'extend', 'edit')
+           OR o.command LIKE 'video %'
+       )
+       AND (:profile IS NULL OR o.profile_name = :profile)
+       AND (:since IS NULL OR COALESCE(o.completed_at, o.started_at) >= :since)
+       AND COALESCE(a.model, o.model) IS NOT NULL
+"""
+
+
+def _extract_resolution(metadata_json: object) -> str | None:
+    if not metadata_json or not isinstance(metadata_json, str):
+        return None
+    try:
+        data = json.loads(metadata_json)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        res = data.get("resolution")
+        if isinstance(res, str) and res.strip():
+            return res.strip()
+    return None
+
+
+def video_credit_events(
+    *,
+    db_path: Path,
+    profile: str | None = None,
+    since: datetime | None = None,
+) -> list[VideoCreditEvent]:
+    """Every succeeded Flow video clip in the local catalog; ``[]`` if no catalog exists yet."""
+    if not db_path.exists():
+        return []
+    since_iso = _as_utc(since).isoformat().replace("+00:00", "Z") if since is not None else None
+    with DataStore.open_readonly(db_path) as store:
+        try:
+            params = {"profile": profile, "since": since_iso}
+            rows = store.conn.execute(_VIDEO_CREDIT_EVENTS_SQL, params).fetchall()
+        except sqlite3.Error as exc:
+            msg = f"Catalog query failed: {exc}"
+            raise DataStoreError(msg) from exc
+    return [
+        VideoCreditEvent(
+            profile=str(row["profile"]),
+            model=str(row["model"]),
+            at=_as_utc(datetime.fromisoformat(str(row["at"]))),
+            duration_seconds=(
+                float(row["duration_seconds"]) if row["duration_seconds"] is not None else None
+            ),
+            resolution=_extract_resolution(row["op_metadata_json"]),
         )
         for row in rows
     ]

@@ -61,6 +61,7 @@ from gflow_cli.services.catalog_sync import (
     parse_project_contents,
     run_sync,
 )
+from gflow_cli.services.credit_usage import collect_credit_usage
 from gflow_cli.services.image_usage import collect_image_usage
 from gflow_cli.services.media_recovery import (
     _ROUTE_DATA_MEDIA as _ROUTE_DATA_MEDIA,
@@ -851,6 +852,62 @@ def usage_cmd(profile: str | None, as_json: bool, output_format: str = "table") 
         click.echo(json.dumps(payload))
         return
     _emit_image_usage(payload["windows"])
+
+
+def _emit_credit_usage(profiles: list[dict[str, Any]]) -> None:
+    if not profiles:
+        Console().print("No Flow video generations recorded in the current monthly billing cycle.")
+        return
+    table = Table(title="Monthly Flow AI credit usage (local estimate)")
+    table.add_column("profile")
+    table.add_column("tier")
+    table.add_column("credits", justify="right")
+    table.add_column("videos", justify="right")
+    table.add_column("resets")
+    for p in profiles:
+        resets_local = datetime.fromisoformat(p["resets_at"]).astimezone().strftime("%Y-%m-%d")
+        table.add_row(
+            escape(str(p["profile"])),
+            escape(str(p["tier"])),
+            f"{p['credits_used']:,} / {p['monthly_limit']:,} ({p['used_pct']:.1f}%)",
+            str(p["videos"]),
+            resets_local,
+        )
+    Console().print(table)
+
+
+@spends_credits(False)
+@data.command("credit-usage")
+@_PROFILE_OPT
+@click.option(
+    "--tier",
+    type=click.Choice(["free", "plus", "pro", "ultra"], case_sensitive=False),
+    default="ultra",
+    show_default=True,
+    help="Google AI subscription tier for monthly credit limit and Veo Lite pricing.",
+)
+@click.option(
+    "--reset-day",
+    type=click.IntRange(1, 31),
+    default=1,
+    show_default=True,
+    help="Day of the month when the billing cycle resets.",
+)
+@output_format_option(allow_id=False, help="Output format (json|table).")
+@_guard
+def credit_usage_cmd(
+    profile: str | None,
+    tier: str,
+    reset_day: int,
+    as_json: bool,
+    output_format: str = "table",
+) -> None:
+    """Estimate monthly Flow AI credits spent from gflow's local catalog (zero API calls)."""
+    payload = collect_credit_usage(profile, tier=tier, reset_day=reset_day)
+    if as_json or output_format == OutputFormat.JSON.value:
+        click.echo(json.dumps(payload))
+        return
+    _emit_credit_usage(payload["profiles"])
     click.echo(payload["note"])
 
 
