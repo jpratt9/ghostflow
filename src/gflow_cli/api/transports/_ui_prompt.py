@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from gflow_cli.api.human_mouse import human_click
+from gflow_cli.api.human_mouse import human_click, human_type
 from gflow_cli.api.transports._common import raise_if_known_landing
 from gflow_cli.api.transports._ui_common import (
     _BODY_SLOT_MOUNT_POLL_MS,
@@ -418,7 +418,7 @@ class PromptInputMixin(PageNavigationMixin):
         await self._verify_body_prompt_focus(page, input_box, out_dir)
         await input_box.press("Control+A")
         await input_box.press("Delete")
-        await input_box.press_sequentially(full_prompt)
+        await human_type(page, input_box, full_prompt, locator_bound=True)
         await page.wait_for_timeout(_jitter_ms(500))
 
         # Readback guard — abort BEFORE submit if the typing landed in the

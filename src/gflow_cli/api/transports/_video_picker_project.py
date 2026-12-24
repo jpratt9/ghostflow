@@ -7,12 +7,12 @@ A part of `VideoGenerationMixin`, moved byte-identical from
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
-import random
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import structlog
 
+from gflow_cli.api.human_mouse import human_type
 from gflow_cli.api.transports._common import extract_project_id
 from gflow_cli.api.transports._video_common import (
     _FLOW_BRANDING_TITLES,
@@ -464,8 +464,7 @@ class PickerProjectMixin(VideoSettingsMixin):
             )
             return None
         await search.fill("")
-        # Human-like typing jitter to dodge WAF heuristics — not security.
-        await search.press_sequentially(term, delay=random.randint(10, 50))  # NOSONAR  # noqa: S311 - human-pacing jitter, not cryptography
+        await human_type(page, search, term)
         await page.wait_for_timeout(800)
         rendered = await VideoGenerationMixin._picker_grid_fingerprint(page)
         found = True

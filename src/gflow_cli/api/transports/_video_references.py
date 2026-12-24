@@ -8,7 +8,6 @@ A part of `VideoGenerationMixin`, moved byte-identical from
 from __future__ import annotations
 
 import asyncio
-import random
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -17,7 +16,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import structlog
 
-from gflow_cli.api.human_mouse import human_click
+from gflow_cli.api.human_mouse import human_click, human_type
 from gflow_cli.api.transports._common import extract_project_id
 from gflow_cli.api.transports._video_common import (
     _CONTEXT_INCLUDE_TIER_NAMES,
@@ -72,9 +71,7 @@ class ReferenceAttachMixin(PickerProjectMixin):
 
         search_input = page.locator(PICKER_SEARCH_INPUT)
         await human_click(search_input)
-        # Human-like typing jitter to dodge WAF bot heuristics — not a security
-        # context, so a plain PRNG is fine.
-        await search_input.press_sequentially(name, delay=random.randint(10, 50))  # NOSONAR  # noqa: S311 - human-pacing jitter, not cryptography
+        await human_type(page, search_input, name)
         await page.wait_for_timeout(600)
 
         # Text match — apostrophes in the display name would break a
@@ -326,8 +323,7 @@ class ReferenceAttachMixin(PickerProjectMixin):
         if not await search.count():
             return False  # no search box (older / #174 full-page cohort) → upload
         await search.fill("")
-        # Human-like typing jitter to dodge WAF heuristics — not security.
-        await search.press_sequentially(filename, delay=random.randint(10, 50))  # NOSONAR  # noqa: S311 - human-pacing jitter, not cryptography
+        await human_type(page, search, filename)
         await page.wait_for_timeout(600)
 
         # Match the tile by its image ALT (= the exact filename, locale-invariant).
