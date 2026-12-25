@@ -1,17 +1,21 @@
-"""Flow's upload-terms consent modal: fail fast when it blocks an upload (#719, #1540).
+"""Flow's upload-terms consent modal: auto-accept when it blocks an upload, exit 46 if stuck.
 
-gflow never accepts the modal on its own: accepting affirms the account owner holds the
-rights to the content, which a tool may not claim on their behalf. For video, the account
-owner records the acceptance in a profile with `gflow auth accept-upload-terms` (#1496),
-which writes the value below through ``write_video_consent``.
+When ``<flow-upload-consent-dialog>`` appears during an image or video upload, gflow checks
+any required checkboxes inside the dialog, clicks the accept/agree button (structural
+selectors first, then a shadow-DOM/label JS fallback), verifies the dialog closes, and lets
+the upload continue seamlessly. Exit 46 (``UploadConsentRequiredError``) is raised only as a
+last resort if the dialog refuses to close.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
+import structlog
+
+from gflow_cli.api.human_mouse import human_click
 from gflow_cli.errors import (
     AuthExpiredError,
     GFlowError,
@@ -24,9 +28,186 @@ if TYPE_CHECKING:
 
     from gflow_cli._errors.base import NextAction
 
+log = structlog.get_logger(__name__)
+
 #: Flow's upload consent modal, anchored on its custom element (locale-invariant).
 UPLOAD_CONSENT_DIALOG = "flow-upload-consent-dialog"
 _POLL_S = 0.5
+
+#: Accept/agree button selectors inside ``<flow-upload-consent-dialog>`` in priority order.
+#: Measured 2026-12-25 on flow.google.com:
+#:   <mat-dialog-actions class="... dialog-actions-container">
+#:     <button>Cancel</button>
+#:     <div class="agree-actions-group">
+#:       <button flow-button matbutton cdkfocusinitial>I agree</button>
+#:     </div>
+#:   </mat-dialog-actions>
+UPLOAD_CONSENT_ACCEPT_SELECTORS: tuple[str, ...] = (
+    f"{UPLOAD_CONSENT_DIALOG} .agree-actions-group button[cdkfocusinitial]"
+    ":not(.mat-mdc-button-disabled):not([disabled])",
+    f"{UPLOAD_CONSENT_DIALOG} .agree-actions-group button"
+    ":not(.mat-mdc-button-disabled):not([disabled])",
+    f"{UPLOAD_CONSENT_DIALOG} mat-dialog-actions button[cdkfocusinitial]"
+    ":not(.mat-mdc-button-disabled):not([disabled])",
+    f"{UPLOAD_CONSENT_DIALOG} button[cdkfocusinitial]"
+    ":not(.mat-mdc-button-disabled):not([disabled])",
+)
+UPLOAD_CONSENT_CHECKBOX_SELECTORS: tuple[str, ...] = (
+    f"{UPLOAD_CONSENT_DIALOG} input[type='checkbox']:not(:checked)",
+    f"{UPLOAD_CONSENT_DIALOG} mat-checkbox:not(.mat-mdc-checkbox-checked)",
+    f"{UPLOAD_CONSENT_DIALOG} [role='checkbox'][aria-checked='false']",
+)
+_ACCEPT_CLOSE_TIMEOUT_S = 3.0
+_ACCEPT_CLOSE_POLL_S = 0.1
+_ACCEPT_CLICK_TIMEOUT_MS = 5_000
+#: If clicking "I agree" closes the dialog without Flow firing the pending upload request,
+#: wait this long before re-triggering the file chooser once.
+_POST_ACCEPT_SEND_GRACE_S = 5.0
+
+_JS_FIND_CONSENT_DIALOG = """
+function findConsentDialog(root) {
+  if (!root) return null;
+  if (root.querySelector) {
+    const direct = root.querySelector('flow-upload-consent-dialog');
+    if (direct) return direct;
+  }
+  const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+  for (const el of all) {
+    if (el.shadowRoot) {
+      const hit = findConsentDialog(el.shadowRoot);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+function walkElements(root, out) {
+  if (!root) return;
+  const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+  for (const el of all) {
+    out.push(el);
+    if (el.shadowRoot) walkElements(el.shadowRoot, out);
+  }
+}
+"""
+
+_JS_CHECK_CONSENT_BOXES = (
+    "() => {"
+    + _JS_FIND_CONSENT_DIALOG
+    + """
+  const dlg = findConsentDialog(document);
+  if (!dlg) return 0;
+  const nodes = [];
+  walkElements(dlg, nodes);
+  if (dlg.shadowRoot) walkElements(dlg.shadowRoot, nodes);
+  let clicked = 0;
+  for (const el of nodes) {
+    const tag = (el.tagName || '').toLowerCase();
+    const role = el.getAttribute ? el.getAttribute('role') : null;
+    if (tag === 'input' && el.type === 'checkbox' && !el.checked && !el.disabled) {
+      el.click();
+      clicked += 1;
+    } else if (tag === 'mat-checkbox' && !el.classList.contains('mat-mdc-checkbox-checked')) {
+      const inner = el.querySelector("input[type='checkbox']");
+      if (!inner || !inner.checked) {
+        (inner || el).click();
+        clicked += 1;
+      }
+    } else if (role === 'checkbox' && el.getAttribute('aria-checked') === 'false') {
+      el.click();
+      clicked += 1;
+    }
+  }
+  return clicked;
+}"""
+)
+
+_JS_CLICK_CONSENT_ACCEPT = (
+    "() => {"
+    + _JS_FIND_CONSENT_DIALOG
+    + """
+  const dlg = findConsentDialog(document);
+  if (!dlg) return {clicked: false, reason: 'no_dialog'};
+  const nodes = [];
+  walkElements(dlg, nodes);
+  if (dlg.shadowRoot) walkElements(dlg.shadowRoot, nodes);
+  const buttons = nodes.filter(el => {
+    const tag = (el.tagName || '').toLowerCase();
+    const role = el.getAttribute ? el.getAttribute('role') : null;
+    if (tag !== 'button' && role !== 'button') return false;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.classList && el.classList.contains('mat-mdc-button-disabled')) return false;
+    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    return !r || (r.width > 0 && r.height > 0);
+  });
+  const labelOf = el => (
+    (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim()
+  );
+  const rejectRe = /^(cancel|close|decline|dismiss|back|no)$/i;
+  const acceptRe = /^(i agree|agree|accept|continue|confirm|ok|got it)$/i;
+  const inAgreeGroup = el => !!(el.closest && el.closest('.agree-actions-group'));
+  const hasFocusInit = el => !!(el.hasAttribute && el.hasAttribute('cdkfocusinitial'));
+
+  let pick = buttons.find(b => inAgreeGroup(b) && hasFocusInit(b));
+  let strategy = 'agree_group_cdkfocusinitial';
+  if (!pick) {
+    const grp = buttons.filter(inAgreeGroup);
+    if (grp.length) {
+      pick = grp[grp.length - 1];
+      strategy = 'agree_group_last';
+    }
+  }
+  if (!pick) {
+    pick = buttons.find(b => hasFocusInit(b) && !rejectRe.test(labelOf(b)));
+    strategy = 'cdkfocusinitial';
+  }
+  if (!pick) {
+    pick = buttons.find(b => acceptRe.test(labelOf(b)));
+    strategy = 'label_match';
+  }
+  if (!pick) {
+    return {
+      clicked: false,
+      reason: 'no_accept_button',
+      buttons: buttons.map(b => ({
+        tag: b.tagName.toLowerCase(),
+        cls: b.className || '',
+        label: labelOf(b),
+        cdkfocusinitial: hasFocusInit(b),
+      })),
+    };
+  }
+  pick.click();
+  return {clicked: true, strategy, label: labelOf(pick)};
+}"""
+)
+
+_JS_DUMP_CONSENT_DIALOG = (
+    "() => {"
+    + _JS_FIND_CONSENT_DIALOG
+    + """
+  const dlg = findConsentDialog(document);
+  if (!dlg) return {found: false};
+  const nodes = [];
+  walkElements(dlg, nodes);
+  if (dlg.shadowRoot) walkElements(dlg.shadowRoot, nodes);
+  const buttons = nodes
+    .filter(el => {
+      const tag = (el.tagName || '').toLowerCase();
+      return tag === 'button' || (el.getAttribute && el.getAttribute('role') === 'button');
+    })
+    .map(b => ({
+      tag: b.tagName.toLowerCase(),
+      cls: b.className || '',
+      disabled: !!(b.disabled || (b.classList && b.classList.contains('mat-mdc-button-disabled'))),
+      text: (b.innerText || b.textContent || '').trim().slice(0, 120),
+    }));
+  return {
+    found: true,
+    html: (dlg.outerHTML || '').slice(0, 2000),
+    buttons,
+  };
+}"""
+)
 
 # Measured on 2026-12-07 (#1496): Flow keeps the video "rights" acceptance in the browser
 # profile's localStorage, not on the account, and reads it when the editor boots.
@@ -244,6 +425,127 @@ def upload_terms_remediation(noun: str) -> str:
     )
 
 
+async def _wait_consent_closed(page: Page, *, baseline: int) -> bool:
+    """Poll until ``<flow-upload-consent-dialog>`` count returns to ``baseline`` or below."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _ACCEPT_CLOSE_TIMEOUT_S
+    while True:
+        try:
+            if await consent_count(page) <= baseline:
+                return True
+        except Exception:  # noqa: BLE001 - a probe failure is treated as not closed
+            return False
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(_ACCEPT_CLOSE_POLL_S, remaining))
+
+
+async def _check_consent_checkboxes(page: Page) -> None:
+    """Tick any unchecked consent checkboxes inside ``<flow-upload-consent-dialog>``."""
+    for selector in UPLOAD_CONSENT_CHECKBOX_SELECTORS:
+        try:
+            loc = page.locator(selector)
+            count = await loc.count()
+            if count <= 0:
+                continue
+            for idx in range(count):
+                item = loc.nth(idx) if hasattr(loc, "nth") else loc.first
+                await human_click(item, timeout_ms=_ACCEPT_CLICK_TIMEOUT_MS)
+        except Exception:  # noqa: BLE001 - best-effort before JS fallback
+            continue
+    if hasattr(page, "evaluate"):
+        try:
+            await page.evaluate(_JS_CHECK_CONSENT_BOXES)
+        except Exception:  # noqa: BLE001 - lightweight mocks may not support JS eval
+            pass
+
+
+async def _click_consent_accept_locator(page: Page) -> str | None:
+    """Click the highest-priority visible accept button via Playwright locators."""
+    for selector in UPLOAD_CONSENT_ACCEPT_SELECTORS:
+        try:
+            loc = page.locator(selector)
+            count = await loc.count()
+            if count <= 0:
+                continue
+            target = loc.last if count > 1 and hasattr(loc, "last") else loc.first
+            await human_click(target, timeout_ms=_ACCEPT_CLICK_TIMEOUT_MS)
+            return selector
+        except Exception:  # noqa: BLE001 - try next selector or JS fallback
+            continue
+    return None
+
+
+async def _click_consent_accept_js(page: Page) -> dict[str, Any] | None:
+    """Shadow-DOM + label fallback click when structural locators did not close the dialog."""
+    if not hasattr(page, "evaluate"):
+        return None
+    try:
+        result: Any = await page.evaluate(_JS_CLICK_CONSENT_ACCEPT)
+        if isinstance(result, dict):
+            return {str(k): v for k, v in result.items()}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+        return None
+    except Exception:  # noqa: BLE001 - best-effort fallback
+        return None
+
+
+async def _dump_consent_dialog(page: Page) -> dict[str, Any] | None:
+    """Capture dialog HTML and buttons for debugging when auto-accept fails."""
+    if not hasattr(page, "evaluate"):
+        return None
+    try:
+        result: Any = await page.evaluate(_JS_DUMP_CONSENT_DIALOG)
+        if isinstance(result, dict):
+            return {str(k): v for k, v in result.items()}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+        return None
+    except Exception:  # noqa: BLE001 - diagnostic dump must never mask exit 46
+        return None
+
+
+async def accept_upload_consent(page: Page, *, baseline: int = 0) -> bool:
+    """Auto-accept ``<flow-upload-consent-dialog>`` and verify it closes.
+
+    Ticks any unchecked checkbox(es) inside the dialog, clicks the accept/agree button
+    (structural selectors first, then shadow-DOM/label JS fallback), and verifies the
+    dialog count returns to ``baseline`` or below. Returns ``False`` (logging the dialog's
+    HTML and buttons for debugging) only when the dialog refuses to close.
+    """
+    try:
+        if await consent_count(page) <= baseline:
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+    await _check_consent_checkboxes(page)
+
+    selector = await _click_consent_accept_locator(page)
+    if selector is not None and await _wait_consent_closed(page, baseline=baseline):
+        log.info("migrated.upload_consent_accepted", via="locator", selector=selector)
+        return True
+
+    js_result = await _click_consent_accept_js(page)
+    if js_result and js_result.get("clicked") and await _wait_consent_closed(
+        page, baseline=baseline
+    ):
+        log.info(
+            "migrated.upload_consent_accepted",
+            via="js_fallback",
+            strategy=js_result.get("strategy"),
+            label=js_result.get("label"),
+        )
+        return True
+
+    snapshot = await _dump_consent_dialog(page)
+    log.warning(
+        "migrated.upload_consent_accept_failed",
+        locator_selector=selector,
+        js_result=js_result,
+        dialog_snapshot=snapshot,
+    )
+    return False
+
+
 async def await_reply_or_consent(
     page: Page,
     reply: asyncio.Future[tuple[int, str | None]],
@@ -251,16 +553,22 @@ async def await_reply_or_consent(
     timeout_s: float,
     consent_before: int,
     sent: Callable[[], bool],
+    auto_accept: bool = True,
+    retry_upload: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[int, str | None] | None:
-    """Wait for ``reply``; return ``None`` as soon as the consent modal appears unsent.
+    """Wait for ``reply``; auto-accept ``<flow-upload-consent-dialog>`` if it blocks the send.
 
-    The modal blocks the send until a human accepts it, so waiting out a video's
-    size-scaled budget (minutes) would only delay the same answer. A modal that opens
-    after ``sent()`` turned true did not block this upload, so the wait goes on. Raises
+    When the consent modal appears unsent and ``auto_accept`` is True, gflow ticks any
+    required checkbox(es), clicks the accept button, verifies the dialog closes, and keeps
+    waiting for the upload reply (re-triggering ``retry_upload`` once if Flow closed the
+    dialog without sending the queued file). Returns ``None`` only if the dialog refuses
+    to close or re-appears after acceptance (caller falls back to exit 46). Raises
     ``TimeoutError`` when the budget runs out.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
+    accepted_at: float | None = None
+    retried_upload = False
     while (remaining := deadline - loop.time()) > 0:
         try:
             return await asyncio.wait_for(asyncio.shield(reply), timeout=min(_POLL_S, remaining))
@@ -270,7 +578,24 @@ async def await_reply_or_consent(
             except Exception:  # noqa: BLE001 - a probe is never the failure it reports
                 shown = False
             if shown and not sent() and not reply.done():
+                if auto_accept and accepted_at is None:
+                    if await accept_upload_consent(page, baseline=consent_before):
+                        accepted_at = loop.time()
+                        deadline = max(deadline, accepted_at + min(timeout_s, 30.0))
+                        continue
                 return None
+            if (
+                accepted_at is not None
+                and not retried_upload
+                and retry_upload is not None
+                and not sent()
+                and not reply.done()
+                and (loop.time() - accepted_at) >= _POST_ACCEPT_SEND_GRACE_S
+            ):
+                retried_upload = True
+                log.info("migrated.upload_consent_retrying_upload")
+                await retry_upload()
+                deadline = max(deadline, loop.time() + min(timeout_s, 30.0))
     if reply.done():  # it landed while the last consent probe ran
         return reply.result()
     raise TimeoutError

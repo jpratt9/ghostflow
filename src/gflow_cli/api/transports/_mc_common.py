@@ -38,6 +38,7 @@ from gflow_cli.api.transports._mc_page_guards import guard_promo as guard_promo
 from gflow_cli.api.transports._mc_page_guards import promo_dismissed as promo_dismissed
 from gflow_cli.api.transports._mc_upload_consent import (
     UPLOAD_CONSENT_DIALOG,
+    accept_upload_consent,
     await_reply_or_consent,
     blocked_upload,
     consent_count,
@@ -1837,25 +1838,37 @@ async def toolbar_upload(  # noqa: PLR0913
     try:
         chooser, opened_popover = await open_upload_chooser(page)
         # Flow holds an account's FIRST upload behind a one-time "rights to use this
-        # <noun>" confirmation that renders only after the chooser hands the file over,
-        # and sends nothing until a human accepts (#719). Its buttons carry no anchor and
-        # its copy is translated, so it is found by element, never by text: Flow's own
-        # `<flow-upload-consent-dialog>` fails the wait at once (#1540), and the generic
-        # DIALOG count is the fallback when the budget runs out. Both baselines are taken
-        # BEFORE `set_files` so an already-open modal is never blamed. gflow does not
-        # click it: accepting affirms the account owner holds the rights to the content.
-        # docs/superpowers/spikes/2026-09-08-migrated-upload-fails-two-ways.md
+        # <noun>" confirmation (`<flow-upload-consent-dialog>`) that renders only after
+        # the chooser hands the file over, and sends nothing until accepted (#719, #1540).
+        # `await_reply_or_consent` auto-accepts it and continues the upload seamlessly;
+        # exit 46 is raised only if the dialog refuses to close.
         dialogs_before = await visible_dialogs(page)
         consent_before = await consent_count(page)
+        if consent_before > 0:
+            await accept_upload_consent(page, baseline=0)
+            dialogs_before = await visible_dialogs(page)
+            consent_before = await consent_count(page)
         await chooser.set_files(files)
+
+        async def _retry_choose() -> None:
+            nonlocal opened_popover
+            await dismiss_upload_popover(page, active=opened_popover)
+            retry_chooser, opened_popover = await open_upload_chooser(page)
+            await retry_chooser.set_files(files)
+
         try:
             answer = await await_reply_or_consent(
-                page, reply, timeout_s=timeout_s, consent_before=consent_before, sent=lambda: sent
+                page,
+                reply,
+                timeout_s=timeout_s,
+                consent_before=consent_before,
+                sent=lambda: sent,
+                retry_upload=_retry_choose,
             )
             consent_seen = True  # ``None`` is returned only on the consent element
             blocked = (
                 f"Flow's upload-terms consent dialog ({UPLOAD_CONSENT_DIALOG}) opened and "
-                f"no {request_name} request left the page"
+                f"could not be dismissed; no {request_name} request left the page"
             )
         except TimeoutError:
             if sent or consent_before or not await dialog_opened(page, dialogs_before):

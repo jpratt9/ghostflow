@@ -64,7 +64,11 @@ from gflow_cli.api.transports._mc_page_guards import insert_prompt_text
 from gflow_cli.api.transports._mc_refusal import (
     _submit_refusal,  # pyright: ignore[reportPrivateUsage]
 )
-from gflow_cli.api.transports._mc_upload_consent import UPLOAD_CONSENT_DIALOG, blocked_upload
+from gflow_cli.api.transports._mc_upload_consent import (
+    UPLOAD_CONSENT_DIALOG,
+    accept_upload_consent,
+    blocked_upload,
+)
 from gflow_cli.api.transports._ui_prompt import PromptInputMixin
 from gflow_cli.api.transports.batchexecute import (
     RpcError,
@@ -1132,8 +1136,30 @@ async def _create_attempt(
     await page.locator(FOOTER_UPLOAD).first.wait_for(state="visible", timeout=30_000)
     dialogs_before = await _dialog_count(page)
     consent_before = await _dialog_count(page, UPLOAD_CONSENT_DIALOG)
+    if consent_before:
+        await accept_upload_consent(page, baseline=0)
+        dialogs_before = await _dialog_count(page)
+        consent_before = await _dialog_count(page, UPLOAD_CONSENT_DIALOG)
     upload = partial(_choose_file, page, FOOTER_UPLOAD, portrait)
-    got = await _rpc_replies(page, (CREATE_RPC, UPLOAD_RPC), upload, timeout_s=90, sent=sent)
+
+    async def _watch_consent() -> None:
+        if consent_before is None:
+            return
+        while not sent:
+            await asyncio.sleep(_POLL_S)
+            cur = await _dialog_count(page, UPLOAD_CONSENT_DIALOG)
+            if cur is not None and cur > consent_before and not sent:
+                await accept_upload_consent(page, baseline=consent_before)
+                return
+
+    watcher = asyncio.create_task(_watch_consent())
+    try:
+        got = await _rpc_replies(page, (CREATE_RPC, UPLOAD_RPC), upload, timeout_s=90, sent=sent)
+    finally:
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher
+
     dialogs_after = await _dialog_count(page) if not got and not sent else None
     if dialogs_before is not None and dialogs_after is not None and dialogs_after > dialogs_before:
         consent_after = await _dialog_count(page, UPLOAD_CONSENT_DIALOG)
@@ -1142,6 +1168,12 @@ async def _create_attempt(
             and consent_after is not None
             and consent_after > consent_before
         )
+        if consent and await accept_upload_consent(page, baseline=consent_before or 0):
+            got = await _rpc_replies(
+                page, (CREATE_RPC, UPLOAD_RPC), upload, timeout_s=90, sent=sent
+            )
+            if got or sent:
+                return got, sent
         raise blocked_upload(
             consent,
             f"a dialog opened after the portrait was chosen and no {UPLOAD_RPC} request "

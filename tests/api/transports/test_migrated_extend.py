@@ -1972,14 +1972,16 @@ async def test_the_video_consent_dialog_fails_fast_naming_the_profile_storage(
 
     monkeypatch.setattr(uv, "VIDEO_UPLOAD_BASE_S", 600.0)
     monkeypatch.setattr(consent, "_POLL_S", 0.01)
+    monkeypatch.setattr(consent, "_ACCEPT_CLOSE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(consent, "_ACCEPT_CLOSE_POLL_S", 0.01)
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00")
 
-    async def consent(page: _UploadPage) -> None:
+    async def consent_blocks(page: _UploadPage) -> None:
         page.dialogs += 1
         page.consent += 1
 
-    page = _UploadPage(consent)
+    page = _UploadPage(consent_blocks)
     started = time.monotonic()
     with pytest.raises(MediaUploadRejectedError, match="flow-upload-consent-dialog") as caught:
         await uv.upload_video(page, PID, clip)  # type: ignore[arg-type]
@@ -2000,13 +2002,13 @@ async def test_the_video_consent_dialog_fails_fast_naming_the_profile_storage(
     assert "macOS" in hint
     assert "gflow serve" in hint
     assert "gflow mcp run" in hint
-    # The consent element itself: ask the account owner, not "fix your file" (#1496).
+    # When the consent dialog refuses to close after auto-accept, fall back to exit 46.
     from gflow_cli.errors import UploadConsentRequiredError
 
     assert isinstance(caught.value, UploadConsentRequiredError)
     assert exit_code_for(caught.value) == 46
     assert caught.value.to_problem_details()["next_action"] == "consent"
-    assert len(page.clicks) == 2  # never a click on the consent dialog
+    assert any("agree-actions-group" in sel for sel in page.clicks)
 
 
 @pytest.mark.asyncio
